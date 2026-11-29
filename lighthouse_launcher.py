@@ -989,7 +989,8 @@ def _check_ssh_lockdown_status() -> dict:
             ["ss", "-tlnp"], capture_output=True, text=True, timeout=5,
         ).stdout
         for line in out.splitlines():
-            if "sshd" in line and ":2244" in line and "10." in line:
+            # Any sshd socket bound to a 10.x (VPN) address, whatever the port
+            if "sshd" in line and any(f.startswith("10.") for f in line.split()):
                 state["ssh_bound_to_mesh"] = True
                 break
     except Exception:
@@ -1129,12 +1130,17 @@ def _apply_ssh_lockdown(iface: str, lighthouse_ip: str, subnets: list,
     # UFW rules — clean managed rules first so re-apply is idempotent
     _ufw_remove_managed_rules()
 
+    # Use the ports from config.yaml — hardcoding 8443 blocked the API for
+    # anyone whose internal listen_port is something else.
+    ports = _lighthouse_ports_from_config()
     base_rules = [
-        ["ufw", "allow", "51820/udp", "comment", UFW_RULE_COMMENT],
-        ["ufw", "allow", "8443/tcp", "comment", UFW_RULE_COMMENT],
-        ["ufw", "allow", "443/tcp", "comment", UFW_RULE_COMMENT],
+        ["ufw", "allow", f"{ports['wg_udp']}/udp", "comment", UFW_RULE_COMMENT],
+        ["ufw", "allow", f"{ports['api_tcp']}/tcp", "comment", UFW_RULE_COMMENT],
         ["ufw", "allow", "in", "on", iface, "comment", UFW_RULE_COMMENT],
     ]
+    if ports["wstunnel_tcp"]:
+        base_rules.append(["ufw", "allow", f"{ports['wstunnel_tcp']}/tcp",
+                           "comment", UFW_RULE_COMMENT])
     for cmd in base_rules:
         subprocess.run(cmd, capture_output=True, timeout=10)
 
@@ -1156,33 +1162,100 @@ def _apply_ssh_lockdown(iface: str, lighthouse_ip: str, subnets: list,
     return True
 
 
-def _revert_ssh_lockdown() -> None:
-    """Remove launcher-managed lockdown pieces and managed UFW rules."""
-    removed_any = False
-    if SSHD_DROPIN_PATH.exists():
-        SSHD_DROPIN_PATH.unlink()
-        print_success(f"Removed {SSHD_DROPIN_PATH}")
-        removed_any = True
-    if SSHD_OVERRIDE_PATH.exists():
-        SSHD_OVERRIDE_PATH.unlink()
-        print_success(f"Removed {SSHD_OVERRIDE_PATH}")
-        removed_any = True
-
-    _ufw_remove_managed_rules()
-    print_success(f"Removed UFW rules tagged '{UFW_RULE_COMMENT}'.")
-
-    if removed_any:
-        subprocess.run(["systemctl", "daemon-reload"], timeout=10)
-        result = subprocess.run(
-            ["systemctl", "restart", "ssh"],
-            capture_output=True, text=True, timeout=15,
-        )
-        if result.returncode == 0:
-            print_success("sshd restarted with default config.")
+def _lighthouse_ports_from_config() -> dict:
+    """Read the ports the Lighthouse actually uses from config.yaml.
+    Falls back to the stock defaults if the config can't be read."""
+    ports = {"api_tcp": 8443, "wg_udp": 51820, "wstunnel_tcp": 443}
+    try:
+        import yaml as _yaml
+        cfg = _yaml.safe_load(CONFIG_PATH.read_text()) or {}
+        ports["api_tcp"] = int(cfg.get("listen_port", ports["api_tcp"]))
+        ports["wg_udp"] = int(cfg.get("wireguard", {}).get("listen_port", ports["wg_udp"]))
+        ws = cfg.get("wstunnel", {}) or {}
+        if ws.get("enabled", True):
+            ports["wstunnel_tcp"] = int(ws.get("listen_port", ports["wstunnel_tcp"]))
         else:
-            print_error(f"sshd restart failed: {result.stderr.strip()}")
-    else:
-        print_info("No drop-in or override files to remove.")
+            ports["wstunnel_tcp"] = None
+    except Exception:
+        pass
+    return ports
+
+
+def _restart_sshd() -> bool:
+    """Restart sshd, handling both 'ssh' and 'sshd' unit names and
+    socket-activated setups (where ssh.socket owns the listening port)."""
+    subprocess.run(["systemctl", "daemon-reload"], timeout=10)
+    # If ssh.socket is active it holds the port and ignores ListenAddress/Port
+    # from sshd_config — restart it too so the default port 22 comes back.
+    sock = subprocess.run(["systemctl", "is-active", "ssh.socket"],
+                          capture_output=True, text=True, timeout=5)
+    if sock.stdout.strip() == "active":
+        subprocess.run(["systemctl", "restart", "ssh.socket"],
+                       capture_output=True, timeout=15)
+    for unit in ("ssh", "sshd"):
+        result = subprocess.run(["systemctl", "restart", unit],
+                                capture_output=True, text=True, timeout=15)
+        if result.returncode == 0:
+            return True
+    print_error(f"sshd restart failed: {result.stderr.strip()}")
+    print_info("Check: journalctl -u ssh -e")
+    return False
+
+
+def _revert_ssh_lockdown(disable_ufw: bool = True) -> None:
+    """Undo the SSH lockdown so SSH works normally again (port 22, all interfaces).
+
+    The old revert removed the sshd drop-in and the tagged UFW rules but left
+    UFW *enabled* with its default deny-incoming policy. That meant sshd went
+    back to port 22 while UFW silently blocked port 22 (and, with the tagged
+    rules gone, the Lighthouse API/WireGuard ports too) — so you still could
+    not SSH in, and remote clients could not reach the Lighthouse either.
+    """
+    # 1. sshd drop-in + systemd override
+    for path in (SSHD_DROPIN_PATH, SSHD_OVERRIDE_PATH):
+        if path.exists():
+            path.unlink()
+            print_success(f"Removed {path}")
+
+    # 2. Firewall
+    if _ufw_installed():
+        _ufw_remove_managed_rules()
+        print_success(f"Removed UFW rules tagged '{UFW_RULE_COMMENT}'.")
+        if disable_ufw:
+            subprocess.run(["ufw", "--force", "disable"], capture_output=True, timeout=10)
+            print_success("UFW disabled (back to the pre-lockdown firewall state).")
+        else:
+            # Keep UFW on, but open SSH and every port the Lighthouse needs.
+            ports = _lighthouse_ports_from_config()
+            rules = [
+                ["ufw", "allow", "22/tcp", "comment", "lighthouse-ssh"],
+                ["ufw", "allow", f"{ports['api_tcp']}/tcp", "comment", "lighthouse-api"],
+                ["ufw", "allow", f"{ports['wg_udp']}/udp", "comment", "lighthouse-wg"],
+            ]
+            if ports["wstunnel_tcp"]:
+                rules.append(["ufw", "allow", f"{ports['wstunnel_tcp']}/tcp",
+                              "comment", "lighthouse-wstunnel"])
+            for cmd in rules:
+                subprocess.run(cmd, capture_output=True, timeout=10)
+            print_success(f"UFW kept on; allowed 22/tcp, {ports['api_tcp']}/tcp, "
+                          f"{ports['wg_udp']}/udp"
+                          + (f", {ports['wstunnel_tcp']}/tcp" if ports["wstunnel_tcp"] else ""))
+
+    # 3. Always restart sshd (even if the files were already gone, a stale
+    #    sshd may still be bound to the wg IP only).
+    if _restart_sshd():
+        print_success("sshd restarted with default config (port 22, all interfaces).")
+
+    # 4. Show what sshd is actually listening on so the user can confirm.
+    try:
+        out = subprocess.run(["ss", "-tlnp"], capture_output=True, text=True, timeout=5).stdout
+        lines = [l for l in out.splitlines() if "sshd" in l]
+        if lines:
+            print_info("sshd is now listening on:")
+            for l in lines:
+                print(f"      {l.split()[3]}")
+    except Exception:
+        pass
 
 
 # ─── Management Menu (A2) ───────────────────────────────────────────────────
@@ -1884,8 +1957,16 @@ def menu_ssh_lockdown():
           f"{c.GREEN + 'ENABLED' + c.RESET if locked else c.YELLOW + 'NOT ENABLED' + c.RESET}")
     print()
 
+    # Offer revert whenever ANY piece of the lockdown is present — previously
+    # it was only offered when both files existed, so a half-applied or
+    # half-reverted lockdown (e.g. UFW still on) could never be undone here.
+    partial = (state["sshd_dropin"] or state["systemd_override"]
+               or state["ufw_active"] or state["ssh_bound_to_mesh"])
+
     if locked:
         options = ["Re-apply / refresh lockdown", "Revert lockdown", "Back"]
+    elif partial:
+        options = ["Apply lockdown", "Revert lockdown (partial lockdown detected)", "Back"]
     else:
         options = ["Apply lockdown", "Back"]
 
@@ -1895,14 +1976,20 @@ def menu_ssh_lockdown():
     if selected == "Back":
         return
 
-    if selected == "Revert lockdown":
+    if selected.startswith("Revert lockdown"):
         print()
-        print_warn("This removes the sshd drop-in, systemd override, and UFW rules")
-        print_warn(f"tagged '{UFW_RULE_COMMENT}'. Existing SSH sessions will not be killed.")
+        print_warn("This removes the sshd drop-in and systemd override, removes UFW")
+        print_warn(f"rules tagged '{UFW_RULE_COMMENT}', and restores SSH on port 22.")
+        print_warn("Existing SSH sessions will not be killed.")
+        print()
+        print(f"  {c.BOLD}Firewall after revert:{c.RESET}")
+        print(f"    Disable UFW  → exactly how it was before the lockdown (recommended)")
+        print(f"    Keep UFW on  → allow 22/tcp + the Lighthouse ports from config.yaml")
+        disable_ufw = prompt_confirm("Disable UFW?", default_yes=True)
         if not prompt_confirm("Proceed with revert?", default_yes=False):
             return
         print()
-        _revert_ssh_lockdown()
+        _revert_ssh_lockdown(disable_ufw=disable_ufw)
         wait_for_key()
         return
 
@@ -1954,7 +2041,9 @@ def menu_ssh_lockdown():
     print(f"  {c.BOLD}Summary of changes:{c.RESET}")
     print(f"    • sshd binds only to {ip} and 127.0.0.1 on port {ssh_port}")
     print(f"    • UFW allows SSH from: {', '.join(subnets)}")
-    print(f"    • UFW also allows 51820/udp, 8443/tcp, 443/tcp")
+    _p = _lighthouse_ports_from_config()
+    print(f"    • UFW also allows {_p['wg_udp']}/udp, {_p['api_tcp']}/tcp"
+          + (f", {_p['wstunnel_tcp']}/tcp" if _p['wstunnel_tcp'] else ""))
     print(f"    • UFW trusts all traffic on {iface}")
     print(f"    • systemd override added so sshd waits for {iface} on boot")
     print(f"    • SSH hardening:")
@@ -2007,4 +2096,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()
