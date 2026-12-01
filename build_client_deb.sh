@@ -349,14 +349,51 @@ elif [ "$LIBOQS_FOUND" = false ]; then
     echo "  Building (full output in $BUILD_LOG)..."
     # (steps are chained with && because bash ignores `set -e` inside an
     # `if` test, so each step must explicitly stop the chain on failure)
-    if {
-        cd "$BUILD_DIR" &&
-        git clone --depth 1 https://github.com/open-quantum-safe/liboqs.git &&
-        cd liboqs && mkdir build && cd build &&
-        cmake -GNinja -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=/usr/local $OQS_ARCH_FLAGS .. -Wno-dev &&
-        ninja &&
-        ninja install
-    } > "$BUILD_LOG" 2>&1; then
+    # Parallel jobs by RAM: ~1 job per GB, at least 1, at most the CPU count.
+    # (An unlimited `ninja` on a 1–2 GB board runs out of memory and stalls.)
+    MEM_KB=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+    JOBS=$(( MEM_KB / 1000000 ))
+    [ "$JOBS" -lt 1 ] && JOBS=1
+    [ "$JOBS" -gt "$(nproc)" ] && JOBS=$(nproc)
+    echo "  Using $JOBS compile job(s) for $(( MEM_KB / 1024 )) MB RAM"
+
+    : > "$BUILD_LOG"
+
+    # Each step returns explicitly on failure because `set -e` is ignored
+    # inside a function called from an `if` test.
+    build_liboqs() {
+        cd "$BUILD_DIR" || return 1
+        echo "  Downloading liboqs ${ZERO_LIBOQS_VERSION}..."
+        git clone --depth 1 --branch "$ZERO_LIBOQS_VERSION" \
+            https://github.com/open-quantum-safe/liboqs.git >> "$BUILD_LOG" 2>&1 || return 1
+        cd liboqs && mkdir build && cd build || return 1
+
+        echo "  Configuring..."
+        # Library only (no tests/benchmarks), ML-KEM-1024 only — that's all client.py uses
+        cmake -GNinja -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DOQS_BUILD_ONLY_LIB=ON -DOQS_MINIMAL_BUILD="KEM_ml_kem_1024" \
+            $OQS_ARCH_FLAGS .. -Wno-dev >> "$BUILD_LOG" 2>&1 || return 1
+
+        # Compile in the background and print progress so it never looks frozen
+        echo "  Compiling ($JOBS job(s) at a time, progress every 15 s)..."
+        ninja -j"$JOBS" >> "$BUILD_LOG" 2>&1 &
+        local ninja_pid=$! start=$SECONDS progress done_n total
+        while kill -0 "$ninja_pid" 2>/dev/null; do
+            sleep 15
+            progress=$(grep -o '^\[[0-9]*/[0-9]*\]' "$BUILD_LOG" 2>/dev/null | tail -1)
+            if [ -n "$progress" ]; then
+                done_n=${progress#[}; done_n=${done_n%%/*}
+                total=${progress#*/}; total=${total%]}
+                echo "    ${progress}  $(( done_n * 100 / total ))%  ($(( (SECONDS - start) / 60 )) min so far)"
+            fi
+        done
+        wait "$ninja_pid" || return 1
+
+        echo "  Installing..."
+        ninja install >> "$BUILD_LOG" 2>&1 || return 1
+    }
+
+    if build_liboqs; then
         ldconfig
         echo "  liboqs built and installed successfully"
     else
@@ -422,8 +459,10 @@ pip3 install \
 echo "  WARNING: pip install failed for core packages"
 
 # Install liboqs-python separately (depends on liboqs.so being present)
-pip3 install --break-system-packages liboqs-python 2>/dev/null || \
-pip3 install liboqs-python 2>/dev/null || \
+# Pinned to match the liboqs built above; a mismatched liboqs-python tries
+# to download and build its own liboqs on first import.
+pip3 install --break-system-packages "liboqs-python==${ZERO_LIBOQS_PY_VERSION}" 2>/dev/null || \
+pip3 install "liboqs-python==${ZERO_LIBOQS_PY_VERSION}" 2>/dev/null || \
 echo "  WARNING: liboqs-python install failed — post-quantum crypto unavailable"
 
 echo "  Python dependencies installed"

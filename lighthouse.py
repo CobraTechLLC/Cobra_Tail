@@ -78,6 +78,9 @@ _lighthouse_start_time: float = 0.0
 
 # ─── wstunnel subprocess handle ──────────────────────────────────────────────
 _wstunnel_process: subprocess.Popen | None = None
+_wstunnel_started_at: float = 0.0
+_wstunnel_stopping = threading.Event()   # set on shutdown so the watchdog doesn't restart it
+WSTUNNEL_LOG = "/var/log/lighthouse-wstunnel.log"
 
 # ─── UART Frame Protocol (matches Vault's protocol) ─────────────────────────
 
@@ -187,7 +190,7 @@ def _find_wstunnel() -> str:
 
 def _start_wstunnel_server() -> None:
     """Launch the wstunnel server as a managed subprocess."""
-    global _wstunnel_process
+    global _wstunnel_process, _wstunnel_started_at
 
     ws_cfg = CONFIG.get("wstunnel", {})
     if not ws_cfg.get("enabled", False):
@@ -215,7 +218,7 @@ def _start_wstunnel_server() -> None:
         # then wstunnel blocks on its next log write, freezing every
         # client that is on the TCP fallback.
         try:
-            ws_log = open("/var/log/lighthouse-wstunnel.log", "ab")
+            ws_log = open(WSTUNNEL_LOG, "ab")
         except OSError:
             ws_log = subprocess.DEVNULL
         _wstunnel_process = subprocess.Popen(
@@ -225,6 +228,7 @@ def _start_wstunnel_server() -> None:
         )
         if ws_log is not subprocess.DEVNULL:
             ws_log.close()
+        _wstunnel_started_at = time.time()
         log.info(f"wstunnel: started (PID {_wstunnel_process.pid}) "
                  f"ws://0.0.0.0:{listen_port} → {forward_to}")
     except Exception as e:
@@ -236,6 +240,7 @@ def _stop_wstunnel_server() -> None:
     """Terminate the wstunnel subprocess gracefully."""
     global _wstunnel_process
 
+    _wstunnel_stopping.set()             # tell the watchdog this exit is on purpose
     if _wstunnel_process is None:
         return
 
@@ -256,6 +261,59 @@ def _stop_wstunnel_server() -> None:
         log.warning(f"wstunnel: error during shutdown — {e}")
     finally:
         _wstunnel_process = None
+
+
+def _wstunnel_log_tail(n: int = 8) -> list[str]:
+    """Last few lines of wstunnel's own log (its output doesn't go to the journal)."""
+    try:
+        with open(WSTUNNEL_LOG, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 8192))
+            lines = f.read().decode(errors="replace").splitlines()
+        return [l for l in lines if l.strip()][-n:]
+    except OSError:
+        return []
+
+
+def _wstunnel_watchdog() -> None:
+    """Restart wstunnel if it exits on its own, and log why it died.
+
+    Before this, wstunnel was started once and never checked again: if it
+    crashed, the Lighthouse kept running without the TCP fallback until
+    someone restarted the whole service.
+    """
+    delay = 5
+    while not _wstunnel_stopping.wait(10):
+        proc = _wstunnel_process
+        if proc is None or proc.poll() is None:
+            # Running (or never started). Reset the back-off once it has been
+            # stable for 10 minutes so an occasional crash restarts quickly.
+            if proc is not None and time.time() - _wstunnel_started_at > 600:
+                delay = 5
+            continue
+        if _wstunnel_stopping.is_set():
+            return
+
+        code = proc.returncode
+        if code is not None and code < 0:
+            try:
+                why = f"killed by signal {_signal.Signals(-code).name}"
+            except ValueError:
+                why = f"killed by signal {-code}"
+            if code == -9:
+                why += " (often the kernel's out-of-memory killer — check: dmesg | grep -i oom)"
+        else:
+            why = f"exit code {code}"
+        ran_for = int(time.time() - _wstunnel_started_at)
+        log.warning(f"wstunnel: stopped unexpectedly after {ran_for}s ({why}) "
+                    f"— restarting in {delay}s")
+        for line in _wstunnel_log_tail():
+            log.warning(f"wstunnel log: {line}")
+
+        if _wstunnel_stopping.wait(delay):
+            return
+        _start_wstunnel_server()
+        delay = min(delay * 2, 300)          # back off if it keeps crashing
 
 
 # ─── TLS Certificate Management ─────────────────────────────────────────────
@@ -3504,6 +3562,7 @@ def main():
     ws_cfg = CONFIG.get("wstunnel", {})
     if ws_cfg.get("enabled", False):
         _start_wstunnel_server()
+        threading.Thread(target=_wstunnel_watchdog, daemon=True).start()
 
     # Register clean shutdown for wstunnel subprocess
     atexit.register(_stop_wstunnel_server)

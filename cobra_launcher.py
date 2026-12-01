@@ -445,6 +445,23 @@ def stop_service() -> bool:
                 except Exception as e:
                     print(f"  {YELLOW}Error stopping tunnel {iface}: {e}{RESET}")
                 time.sleep(1)
+
+            # /uninstalltunnelservice returns before Windows has finished
+            # removing the adapter. If the client starts again while wg_quantum
+            # still answers, it sees "config unchanged, tunnel up", skips the
+            # rebuild and sits on a tunnel that disappears a moment later —
+            # which is why Restart didn't work but Stop, wait, Start did.
+            wg_exe = Path(wireguard_exe).parent / "wg.exe"
+            if wg_exe.exists():
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    still_up = [i for i in ("wg_quantum", "wg_mesh")
+                                if run_cmd([str(wg_exe), "show", i], timeout=5).returncode == 0]
+                    if not still_up:
+                        break
+                    time.sleep(0.5)
+                else:
+                    print(f"  {YELLOW}Tunnel adapters still present after 15s: {', '.join(still_up)}{RESET}")
         else:
             print(f"  {YELLOW}WireGuard not found — tunnels may still be running{RESET}")
 

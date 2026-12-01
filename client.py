@@ -291,6 +291,15 @@ WSTUNNEL_LOCAL_UDP_PORT = 51820            # Local UDP port that wstunnel expose
 WSTUNNEL_REMOTE_PORT = 443                 # TCP port where wstunnel server listens
 WSTUNNEL_HEALTH_INTERVAL = 30              # Re-check wstunnel process health every 30s
 
+# Main tunnel (wg_quantum) health. With PersistentKeepalive = 25 a live tunnel
+# re-handshakes about every 2 minutes; WireGuard drops a session 180s after its
+# last handshake. Older than this means the tunnel is dead even if the
+# Lighthouse API (heartbeats) still answers — e.g. after the Lighthouse's
+# 24-hour PSK rotation, which the client otherwise never picks up on LAN.
+MAIN_TUNNEL_HEALTH_INTERVAL = 30           # seconds between checks
+MAIN_TUNNEL_STALE_S = 200                  # handshake older than this = dead tunnel
+MAIN_TUNNEL_GRACE_S = 60                   # don't judge a tunnel younger than this
+
 # ─── STUN Cache (Phase 4 optimization) ───────────────────────────────────────
 STUN_CACHE_TTL = 300  # Reuse cached STUN/NAT data for 5 minutes between refreshes
 _stun_cache = {
@@ -1623,6 +1632,26 @@ def _check_wg_handshake(timeout: float = WSTUNNEL_HANDSHAKE_TIMEOUT) -> bool:
 
     log.warning(f"No WireGuard handshake within {timeout}s — UDP likely blocked")
     return False
+
+
+def _main_tunnel_handshake_age() -> float | None:
+    """Seconds since wg_quantum's last handshake.
+    Returns float('inf') if it has never handshaken, or None if it can't be read
+    (interface missing or wg not usable) — callers treat None as 'unknown'."""
+    try:
+        wg_path = _find_wg_windows() if platform.system() == "Windows" else "wg"
+        r = subprocess.run([wg_path, "show", "wg_quantum", "latest-handshakes"],
+                           capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return None
+        newest = 0
+        for line in r.stdout.strip().splitlines():
+            parts = line.split("\t")
+            if len(parts) == 2 and parts[1].strip().isdigit():
+                newest = max(newest, int(parts[1].strip()))
+        return float("inf") if newest == 0 else max(0.0, time.time() - newest)
+    except Exception:
+        return None
 
 # ─── State Persistence ───────────────────────────────────────────────────────
 
@@ -4220,6 +4249,7 @@ class QuantumVPNService:
         self._consecutive_failures = 0            # Count of consecutive reconnect failures
         self._last_reconnect_attempt = 0  # Independent timer for reconnect loop
         self._mesh_rebuild_pending = 0.0  # Timestamp for delayed mesh rebuild after reconnect
+        self._connected_at = 0.0          # When the main tunnel last came up (health-check grace)
 
     def run(self) -> None:
         """Main service entry point."""
@@ -4315,6 +4345,7 @@ class QuantumVPNService:
         last_candidate_warm = 0
         last_wstunnel_check = 0
         last_mesh_ip_health = 0
+        last_tunnel_health = 0
 
         # Heartbeat jitter: randomize the interval each cycle so N clients
         # don't all hit the Lighthouse in the same second window
@@ -4442,6 +4473,28 @@ class QuantumVPNService:
                             _stop_wstunnel()
                             self._handle_connection_loss()
                     last_wstunnel_check = now
+
+                # Main tunnel health check. Heartbeats go to the Lighthouse API,
+                # which on the LAN is reached directly — NOT through wg_quantum —
+                # so a dead tunnel (stale PSK after the Lighthouse's key rotation,
+                # or a tunnel service torn down underneath us) kept looking
+                # "connected" forever. Watch the actual WireGuard handshake.
+                if now - last_tunnel_health >= MAIN_TUNNEL_HEALTH_INTERVAL:
+                    last_tunnel_health = now
+                    if self.connected and now - self._connected_at >= MAIN_TUNNEL_GRACE_S:
+                        age = _main_tunnel_handshake_age()
+                        if age is not None and age > MAIN_TUNNEL_STALE_S:
+                            shown = "never" if age == float("inf") else f"{age:.0f}s ago"
+                            log.warning(
+                                f"Main tunnel is dead (last WireGuard handshake: {shown}) "
+                                f"— tearing it down and reconnecting"
+                            )
+                            # Take it down first so _full_connect does a real rebuild
+                            # instead of the "config unchanged, tunnel up" fast path.
+                            _wireguard_down()
+                            self._handle_connection_loss()
+                            # Reconnect promptly — this is a known-bad tunnel, not a flaky network
+                            self._last_reconnect_attempt = 0
 
                 # Mesh interface IP health check — verify the interface has its IP
                 # Catches the silent failure where wg_mesh is "up" (crypto works)
@@ -4707,6 +4760,7 @@ class QuantumVPNService:
 
                 if tunnel_up and handshake_ok:
                     self.connected = True
+                    self._connected_at = time.time()
 
                     # Step 6: Once tunnel is up with full routing (remote/public mode),
                     # switch Lighthouse URL to the VPN-internal address.
