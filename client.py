@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 import random
+import re
 import logging
 from pathlib import Path
 from datetime import datetime, timezone
@@ -340,69 +341,105 @@ CERT_FINGERPRINT_PATH = CONFIG_DIR / "cert_fingerprint"
 
 class CertPinningAdapter(requests.adapters.HTTPAdapter):
     """
-    Custom HTTPS adapter that verifies the server certificate's SHA-256
-    fingerprint matches the pinned value. Defeats MITM even with self-signed certs.
+    HTTPS adapter that only talks to a server whose certificate has the pinned
+    SHA-256 fingerprint. Defeats MITM even with self-signed certs.
+
+    The check is urllib3's assert_fingerprint, which runs inside the TLS
+    handshake of the connection that carries the request — so a wrong
+    certificate aborts the connection before a single byte of the request
+    (including the Authorization header) is sent.
+
+    The previous version sent the request first and then opened a *second*
+    connection to look at the certificate, and only logged a warning if that
+    lookup failed. An interceptor saw every request, and could pass the check
+    by forwarding just the second connection to the real Lighthouse.
     """
 
     def __init__(self, fingerprint: str, **kwargs):
-        self.pinned_fingerprint = fingerprint.lower().replace(":", "")
+        self.pinned_fingerprint = fingerprint.lower().replace(":", "").strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", self.pinned_fingerprint):
+            raise ValueError("cert fingerprint must be a SHA-256 hex digest")
         super().__init__(**kwargs)
 
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["assert_fingerprint"] = self.pinned_fingerprint
+        return super().init_poolmanager(*args, **kwargs)
+
     def send(self, request, **kwargs):
+        # A self-signed cert can't pass CA validation; the fingerprint is the check
         kwargs["verify"] = False
-        response = super().send(request, **kwargs)
-        self._verify_fingerprint(request.url)
-        return response
-
-    def _verify_fingerprint(self, url: str) -> None:
-        """Verify the server's cert fingerprint matches our pinned value."""
-        from urllib.parse import urlparse
-        parsed = urlparse(url)
-        if parsed.scheme != "https":
-            return
-
-        host = parsed.hostname
-        port = parsed.port or 443
-
-        try:
-            pem_cert = ssl.get_server_certificate((host, port))
-            from cryptography import x509
-            from cryptography.hazmat.primitives.serialization import Encoding
-            cert = x509.load_pem_x509_certificate(pem_cert.encode())
-            der_bytes = cert.public_bytes(Encoding.DER)
-            actual_fp = hashlib.sha256(der_bytes).hexdigest()
-
-            if actual_fp != self.pinned_fingerprint:
-                raise ssl.SSLError(
-                    f"CERTIFICATE FINGERPRINT MISMATCH — possible MITM attack!\n"
-                    f"  Expected: {self.pinned_fingerprint}\n"
-                    f"  Got:      {actual_fp}\n"
-                    f"  Server:   {host}:{port}\n"
-                    f"If you regenerated the cert, update --cert-fingerprint"
-                )
-
-            log.debug(f"Cert fingerprint verified for {host}:{port}")
-
-        except ssl.SSLError:
-            raise
-        except Exception as e:
-            log.warning(f"Could not verify cert fingerprint for {host}:{port}: {e}")
+        return super().send(request, **kwargs)
 
 
-def create_pinned_session(fingerprint: str = None) -> requests.Session:
-    """Create a requests Session with certificate pinning if a fingerprint is set."""
+# ─── Device credentials ─────────────────────────────────────────────────────
+# Issued once by the Lighthouse at enrollment and sent as a Bearer token on
+# every call. Kept in its own file, readable by its owner only.
+
+DEVICE_SECRET_PATH = CONFIG_DIR / "device_secret"
+
+
+def save_device_secret(secret: str) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = DEVICE_SECRET_PATH.with_name(DEVICE_SECRET_PATH.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(secret)
+    os.replace(tmp, DEVICE_SECRET_PATH)
+    if platform.system() == "Windows":
+        # Program Files is readable by every local user; limit it to
+        # Administrators and SYSTEM, which is what the client runs as.
+        subprocess.run(["icacls", str(DEVICE_SECRET_PATH), "/inheritance:r",
+                        "/grant:r", "*S-1-5-32-544:F", "/grant:r", "*S-1-5-18:F"],
+                       capture_output=True)
+
+
+def load_device_secret() -> str:
+    try:
+        return DEVICE_SECRET_PATH.read_text().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+_last_401_log = 0.0
+
+
+def _report_unauthorized(resp, *args, **kwargs):
+    """Response hook: make a credentials problem obvious in the log, once a minute."""
+    global _last_401_log
+    if resp.status_code == 401 and time.time() - _last_401_log > 60:
+        _last_401_log = time.time()
+        log.error("Lighthouse refused this device's credentials (HTTP 401). "
+                  "Re-enroll it: on the Lighthouse run "
+                  "'lighthouse add-node <name> --reissue', then 'cobra' → Settings → "
+                  "Re-enroll with the new key.")
+    return resp
+
+
+def create_pinned_session(fingerprint: str = None, device_secret: str = None) -> requests.Session:
+    """A requests Session with certificate pinning and, when the connection is
+    pinned, this device's credentials attached."""
     session = requests.Session()
-    fp = fingerprint or CERT_FINGERPRINT
+    session.hooks["response"].append(_report_unauthorized)
+    fp = fingerprint if fingerprint is not None else CERT_FINGERPRINT
+    secret = device_secret if device_secret is not None else load_device_secret()
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
     if fp:
-        adapter = CertPinningAdapter(fp)
-        session.mount("https://", adapter)
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        session.mount("https://", CertPinningAdapter(fp))
         log.info(f"TLS certificate pinning enabled (fingerprint: {fp[:16]}...)")
+        if secret:
+            session.headers["Authorization"] = f"Bearer {secret}"
+        else:
+            log.warning("No device secret on file — the Lighthouse will refuse this "
+                        "device once it requires authentication. Re-enroll it "
+                        "(on the Lighthouse: lighthouse add-node <name> --reissue).")
     else:
         session.verify = False
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
         log.warning("No cert fingerprint set — TLS verification disabled (vulnerable to MITM)")
+        if secret:
+            # Never hand the credential to a server we can't identify
+            log.error("Device secret NOT sent: no pinned certificate. Re-enroll "
+                      "with an enrollment key that includes the fingerprint.")
 
     return session
 
@@ -2293,7 +2330,8 @@ def poll_mesh_status(lighthouse_url: str, request_id: str,
     while time.time() < deadline:
         try:
             resp = get_session().get(
-                f"{lighthouse_url}/api/v1/mesh/status/{request_id}", timeout=5
+                f"{lighthouse_url}/api/v1/mesh/status/{request_id}",
+                params={"device_id": get_client_id()}, timeout=5
             )
             if resp.status_code == 200:
                 result = resp.json()
@@ -4954,85 +4992,39 @@ class QuantumVPNService:
         )
 
     def _try_auto_heal_fingerprint(self) -> None:
-        """Attempt to detect and fix a stale TLS cert fingerprint.
+        """Report — but never accept — a changed Lighthouse certificate.
 
-        If the Lighthouse regenerated its certificate, our pinned fingerprint
-        won't match and every HTTPS request fails silently with SSLError.
-        This method:
-          1. Connects to the Lighthouse WITHOUT pinning to check reachability
-          2. Fetches the new fingerprint from /api/v1/tls/fingerprint
-          3. Updates the pin, saves to disk, and recreates the TLS session
-
-        Only tries the local URL (same-LAN trust) to limit MITM exposure.
-        Falls back to public URL only if local is not configured.
+        This used to fetch the "new" fingerprint over an unverified connection
+        and pin whatever it got. Anyone able to intercept the connection could
+        make the pin fail, then hand over their own certificate as the
+        replacement, and from then on read and alter everything — including
+        this device's credentials. A real certificate change now needs a
+        deliberate step: re-enroll with a fresh key (which carries the new
+        fingerprint), or update the pin from the cobra menu.
         """
-        global CERT_FINGERPRINT, _session
-
         check_url = self.local_url or self.public_url
         if not check_url:
             return
-
-        log.info(f"Auto-heal: checking if cert fingerprint has changed on {check_url}...")
-
         try:
-            # Create an unpinned session to test raw connectivity
-            import urllib3 as _urllib3
-            _urllib3.disable_warnings(_urllib3.exceptions.InsecureRequestWarning)
-            test_session = requests.Session()
-            test_session.verify = False
-
-            # Step 1: Can we reach the Lighthouse at all without cert pinning?
-            resp = test_session.get(f"{check_url}/api/v1/health", timeout=8)
-            if resp.status_code != 200:
-                log.debug("Auto-heal: Lighthouse not reachable even without pinning")
-                return
-
-            log.info("Auto-heal: Lighthouse reachable without cert pin — checking fingerprint...")
-
-            # Step 2: Fetch the current cert fingerprint from the Lighthouse
-            resp_fp = test_session.get(f"{check_url}/api/v1/tls/fingerprint", timeout=5)
-            if resp_fp.status_code != 200:
-                log.debug("Auto-heal: /api/v1/tls/fingerprint endpoint not available")
-                return
-
-            new_fp = resp_fp.json().get("fingerprint", "")
-            if not new_fp:
-                log.debug("Auto-heal: empty fingerprint returned")
-                return
-
-            current_fp = CERT_FINGERPRINT
-            if new_fp == current_fp:
-                log.debug("Auto-heal: fingerprint unchanged — connection problem is elsewhere")
-                return
-
-            # Fingerprint HAS changed — update everything
-            log.warning(
-                f"Auto-heal: CERT FINGERPRINT CHANGED on Lighthouse.\n"
-                f"  Old: {current_fp[:16]}...\n"
-                f"  New: {new_fp[:16]}...\n"
-                f"  Updating pinned fingerprint and recreating TLS session."
-            )
-
-            CERT_FINGERPRINT = new_fp
-            save_fingerprint(new_fp)
-
-            # Update enrollment file so the new fingerprint persists across restarts
-            if ENROLLMENT_PATH.exists():
-                try:
-                    enrollment = json.loads(ENROLLMENT_PATH.read_text())
-                    enrollment["cert_fingerprint"] = new_fp
-                    enrollment["fingerprint_updated_at"] = datetime.now(timezone.utc).isoformat()
-                    ENROLLMENT_PATH.write_text(json.dumps(enrollment, indent=2))
-                    log.info("Auto-heal: enrollment file updated with new fingerprint")
-                except Exception as e:
-                    log.warning(f"Auto-heal: could not update enrollment file: {e}")
-
-            # Recreate the pinned session with the new fingerprint
-            _session = create_pinned_session(new_fp)
-            log.info("Auto-heal: TLS session recreated with new fingerprint — next connect should succeed")
-
+            from urllib.parse import urlparse
+            u = urlparse(check_url)
+            pem = ssl.get_server_certificate((u.hostname, u.port or 443), timeout=8)
+            der = ssl.PEM_cert_to_DER_cert(pem)
+            seen = hashlib.sha256(der).hexdigest()
         except Exception as e:
-            log.debug(f"Auto-heal: failed — {type(e).__name__}: {e}")
+            log.debug(f"Certificate check: could not reach {check_url}: {e}")
+            return
+        pinned = (CERT_FINGERPRINT or "").lower().replace(":", "")
+        if pinned and seen != pinned:
+            log.error(
+                "CERTIFICATE MISMATCH — the server at %s presented a certificate "
+                "that is not the pinned one.\n"
+                "  Pinned:    %s\n"
+                "  Presented: %s\n"
+                "  If you regenerated the Lighthouse certificate, re-enroll this "
+                "device. If you did not, something is intercepting the "
+                "connection: do not trust this network.",
+                check_url, pinned[:32] + "...", seen[:32] + "...")
 
     def _shutdown(self) -> None:
         """Clean shutdown — tears down all WireGuard interfaces (quantum + mesh).
@@ -6501,19 +6493,35 @@ def _do_enroll(args) -> None:
     print(f"  Token:      {token[:8]}...{token[-8:]}")
     print()
 
-    # Call enroll endpoint (no cert pinning yet — we're getting the fingerprint)
+    # Enrollment keys from current Lighthouses carry the certificate
+    # fingerprint, so even this first request is pinned. Older keys don't, and
+    # then the first certificate seen is trusted (and said so plainly).
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    expected_fp = (getattr(args, "cert_fingerprint", "") or "").lower().replace(":", "")
+    if expected_fp:
+        enroll_session = create_pinned_session(expected_fp, device_secret="")
+        print(f"  Pinned cert:  {expected_fp[:16]}... (from the enrollment key)")
+    else:
+        enroll_session = requests.Session()
+        enroll_session.verify = False
+        print("  WARNING: this key has no certificate fingerprint, so the first")
+        print("  certificate the Lighthouse presents will be trusted. Only enroll")
+        print("  this way on a network you trust.")
+    print()
 
     try:
-        resp = requests.post(
+        resp = enroll_session.post(
             f"{lighthouse_url}/api/v1/enroll",
             json={
                 "token": token,
                 "hostname": socket.gethostname(),
             },
-            verify=False,
             timeout=15,
         )
+    except requests.exceptions.SSLError:
+        print("  ERROR: The Lighthouse certificate does not match the enrollment key.")
+        print("  Something may be intercepting the connection. Enrollment stopped.")
+        sys.exit(1)
     except requests.ConnectionError:
         print(f"  ERROR: Cannot reach Lighthouse at {lighthouse_url}")
         print(f"  Check the URL and make sure the Lighthouse is running.")
@@ -6542,6 +6550,11 @@ def _do_enroll(args) -> None:
     device_id = result["device_id"]
     node_name = result["node_name"]
     fingerprint = result.get("cert_fingerprint", "")
+    if expected_fp and fingerprint and fingerprint.lower().replace(":", "") != expected_fp:
+        print("  ERROR: The Lighthouse reported a different certificate than the key.")
+        sys.exit(1)
+    fingerprint = fingerprint or expected_fp
+    device_secret = result.get("device_secret", "")
     lh_public = result.get("lighthouse_public", lighthouse_url)
     lh_local = result.get("lighthouse_local", "")
 
@@ -6564,6 +6577,12 @@ def _do_enroll(args) -> None:
     # Also save fingerprint to standard location
     if fingerprint:
         save_fingerprint(fingerprint)
+
+    if device_secret:
+        save_device_secret(device_secret)
+    else:
+        print("  WARNING: this Lighthouse did not issue device credentials.")
+        print("  Update the Lighthouse, then re-enroll this device.")
 
     # Write device_id to legacy path for compatibility
     CLIENT_ID_PATH.write_text(device_id)
@@ -6786,4 +6805,4 @@ def main():
             print("\nDiscovery stopped")
 
 if __name__ == "__main__":
-    main()
+    main()

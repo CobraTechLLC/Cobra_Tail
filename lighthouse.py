@@ -37,11 +37,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 import ssl
+import secrets
+import ipaddress
 
 import yaml
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 try:
@@ -158,6 +159,15 @@ def load_config(path: str) -> dict:
     cfg.setdefault("discovery", {"enabled": True, "broadcast_port": 5391, "broadcast_interval": 30})
     cfg.setdefault("local_server_url", "")
     cfg.setdefault("log", {"level": "info"})
+
+    # Device authentication. Every device gets a secret at enrollment and must
+    # present it on every call. allow_unauthenticated_lan is a migration aid:
+    # while it is true, devices that have not been re-enrolled yet can still
+    # talk to the Lighthouse — but only from a private (LAN/VPN) address, never
+    # from the internet. Turn it off once `lighthouse list-nodes` shows every
+    # node with auth=yes.
+    cfg.setdefault("security", {})
+    cfg["security"].setdefault("allow_unauthenticated_lan", True)
 
     # wstunnel TCP fallback — defaults track WireGuard listen port
     wg_port = cfg.get("wireguard", {}).get("listen_port", 51820)
@@ -603,6 +613,15 @@ def init_database(db_path: str) -> None:
                 conn.execute(f"ALTER TABLE mesh_tunnels ADD COLUMN {col}")
             except sqlite3.OperationalError:
                 pass  # Column already exists
+        # ── Per-device API secrets (only the SHA-256 is stored) ──
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS device_secrets (
+                device_id TEXT PRIMARY KEY,
+                secret_hash TEXT NOT NULL UNIQUE,
+                created_at REAL NOT NULL,
+                last_used REAL
+            )
+        """)
         # ── Enrollment tokens for node authorization ──
         conn.execute("""
             CREATE TABLE IF NOT EXISTS enrollment_tokens (
@@ -1338,9 +1357,9 @@ def _kem_relay_store(target_device_id: str, message: dict) -> None:
     """Store a KEM relay message for a target device to pick up."""
     message["_stored_at"] = time.time()
     with _kem_relay_lock:
-        if target_device_id not in _kem_relay:
-            _kem_relay[target_device_id] = []
-        _kem_relay[target_device_id].append(message)
+        box = _kem_relay.setdefault(target_device_id, [])
+        box.append(message)
+        del box[:-50]               # a flood can't grow memory without bound
 
 
 def _kem_relay_fetch(device_id: str) -> list[dict]:
@@ -1435,12 +1454,8 @@ app = FastAPI(
     version="0.6.0",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# No CORS middleware on purpose. Nothing legitimate calls this API from a web
+# page, and allowing every origin let any site a LAN user visited script it.
 
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
@@ -1457,6 +1472,161 @@ async def rate_limit_middleware(request: Request, call_next):
 
     response = await call_next(request)
     return response
+
+# ─── Device Authentication ──────────────────────────────────────────────────
+# Before this, every endpoint trusted whatever device_id the request carried,
+# and /api/v1/peers handed those ids to anyone. Now each enrolled device holds a
+# random 256-bit secret, issued once at enrollment and stored here only as its
+# SHA-256. The device sends it as "Authorization: Bearer <secret>"; the server
+# works out who is calling from the secret alone and refuses any request that
+# claims to be someone else.
+
+def _hash_secret(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def issue_device_secret(device_id: str) -> str:
+    """Create (or replace) a device's API secret and return it. Shown once."""
+    secret = secrets.token_urlsafe(32)
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO device_secrets (device_id, secret_hash, created_at) "
+            "VALUES (?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET "
+            "secret_hash = excluded.secret_hash, created_at = excluded.created_at, "
+            "last_used = NULL",
+            (device_id, _hash_secret(secret), time.time()),
+        )
+    return secret
+
+
+def _device_for_secret(secret: str) -> str | None:
+    if not secret or len(secret) > 200:
+        return None
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT d.device_id, d.last_used FROM device_secrets d "
+            "JOIN enrollment_tokens e ON e.device_id = d.device_id AND e.status = 'used' "
+            "WHERE d.secret_hash = ?",
+            (_hash_secret(secret),),
+        ).fetchone()
+        if row and time.time() - (row["last_used"] or 0) > 300:
+            conn.execute("UPDATE device_secrets SET last_used = ? WHERE device_id = ?",
+                         (time.time(), row["device_id"]))
+    return row["device_id"] if row else None
+
+
+def _is_private_source(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # RFC1918 (which includes the 10.100/10.200 VPN pools), IPv6 ULA,
+    # link-local and loopback. CGNAT (100.64/10) is deliberately not included:
+    # on a phone that is the carrier's network, not yours.
+    if getattr(addr, "ipv4_mapped", None):
+        addr = addr.ipv4_mapped
+    return addr.is_loopback or any(addr in net for net in _LAN_NETS
+                                   if net.version == addr.version)
+
+
+_LAN_NETS = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "fc00::/7", "fe80::/10")]
+
+
+_legacy_seen: dict[str, float] = {}
+
+
+async def authenticate(request: Request) -> str | None:
+    """FastAPI dependency: the device_id of the caller.
+
+    Returns None only for a legacy (not yet re-enrolled) caller on a private
+    address while security.allow_unauthenticated_lan is on. Endpoints treat
+    None as "identity unknown" and skip the ownership checks for it.
+    """
+    header = request.headers.get("authorization", "")
+    if header[:7].lower() == "bearer ":
+        device_id = _device_for_secret(header[7:].strip())
+        if device_id:
+            return device_id
+        _note_auth_failure(request)
+        raise HTTPException(401, "Invalid or revoked device credentials",
+                            headers={"WWW-Authenticate": "Bearer"})
+
+    if (CONFIG.get("security", {}).get("allow_unauthenticated_lan", False)
+            and _is_private_source(request)):
+        host = request.client.host if request.client else "?"
+        now = time.time()
+        if now - _legacy_seen.get(host, 0) > 600:      # one line per host per 10 min
+            _legacy_seen[host] = now
+            log.warning(f"AUTH: unauthenticated legacy client at {host} "
+                        f"({request.url.path}) — re-enroll it, then set "
+                        f"security.allow_unauthenticated_lan: false")
+        return None
+
+    _note_auth_failure(request)
+    raise HTTPException(401, "Authentication required",
+                        headers={"WWW-Authenticate": "Bearer"})
+
+
+async def require_device(caller: str | None = Depends(authenticate)) -> str:
+    """Like authenticate, but legacy callers are refused (sensitive routes)."""
+    if caller is None:
+        raise HTTPException(401, "This endpoint requires device credentials — re-enroll this device")
+    return caller
+
+
+def _require_self(caller: str | None, claimed: str) -> None:
+    """Refuse a request that names a device other than the authenticated one."""
+    if caller is not None and caller != claimed:
+        raise HTTPException(403, "device_id does not match the authenticated device")
+
+
+# Failed credentials are counted per source address; past the limit the
+# address is refused outright for a while, so secrets cannot be guessed.
+_auth_failures: dict[str, list[float]] = {}
+_AUTH_FAIL_LIMIT, _AUTH_FAIL_WINDOW = 10, 600
+
+
+def _note_auth_failure(request: Request) -> None:
+    host = request.client.host if request.client else "?"
+    now = time.time()
+    with _rate_limits_lock:
+        hits = [t for t in _auth_failures.get(host, []) if t > now - _AUTH_FAIL_WINDOW]
+        hits.append(now)
+        _auth_failures[host] = hits
+    if len(hits) in (1, _AUTH_FAIL_LIMIT):
+        log.warning(f"AUTH: rejected credentials from {host} ({request.url.path}, "
+                    f"{len(hits)} in {_AUTH_FAIL_WINDOW // 60} min)")
+
+
+def _auth_blocked(host: str) -> bool:
+    now = time.time()
+    with _rate_limits_lock:
+        hits = [t for t in _auth_failures.get(host, []) if t > now - _AUTH_FAIL_WINDOW]
+        if hits:
+            _auth_failures[host] = hits
+        else:
+            _auth_failures.pop(host, None)
+    return len(hits) >= _AUTH_FAIL_LIMIT
+
+
+@app.middleware("http")
+async def auth_lockout_middleware(request: Request, call_next):
+    host = request.client.host if request.client else "unknown"
+    if _auth_blocked(host):
+        return JSONResponse(status_code=429,
+                            content={"detail": "Too many failed authentication attempts"})
+    return await call_next(request)
+
+
+def _is_localhost(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 # ─── Pydantic Models ────────────────────────────────────────────────────────
 
@@ -1602,8 +1772,15 @@ def _construct_peer_ipv6(peer_id: str) -> str | None:
 
 
 @app.post("/api/v1/register")
-async def register_device(req: RegisterRequest):
+async def register_device(req: RegisterRequest, caller: str | None = Depends(authenticate)):
     """Register a remote client device."""
+    # The Vault registers over its UART link (_handle_vault_register), never
+    # over HTTP. Accepting device_type="vault" here let anyone on the network
+    # skip enrollment and plant a fake Vault whose public key clients would
+    # then encapsulate against.
+    if req.device_type != "client":
+        raise HTTPException(403, "Only client devices register over HTTP")
+    _require_self(caller, req.device_id)
     try:
         base64.b64decode(req.public_key)
     except Exception:
@@ -1616,8 +1793,7 @@ async def register_device(req: RegisterRequest):
             (req.device_id,),
         ).fetchone()
 
-    # Allow the vault to register without enrollment (hardware device on UART)
-    if not enrolled and req.device_type != "vault":
+    if not enrolled:
         raise HTTPException(
             403,
             f"Device {req.device_id} is not enrolled. "
@@ -1732,7 +1908,7 @@ async def register_device(req: RegisterRequest):
     }
 
 @app.post("/api/v1/enroll")
-async def enroll_node(req: EnrollRequest):
+async def enroll_node(req: EnrollRequest, request: Request):
     """
     Validate a one-time enrollment token and return the node's identity.
     Called once during first-time setup on a new device.
@@ -1747,10 +1923,8 @@ async def enroll_node(req: EnrollRequest):
         raise HTTPException(403, "Invalid enrollment token")
 
     if row["status"] != "pending":
-        raise HTTPException(
-            409,
-            f"Token already used by '{row['node_name']}' at {row['used_at']}"
-        )
+        # Don't tell an unknown caller which node used it, or when
+        raise HTTPException(409, "Enrollment token has already been used")
 
     # Check expiry
     if time.time() > row["expires_at"]:
@@ -1769,13 +1943,25 @@ async def enroll_node(req: EnrollRequest):
     node_name = row["node_name"]
     device_id = hashlib.sha256(f"cobra-{node_name}".encode()).hexdigest()[:16]
 
-    # Mark token as used
+    # Mark token as used. Claim it atomically so two racing requests with the
+    # same token can't both enroll. Any older token for this node (a re-issue)
+    # is retired, and the device gets a fresh API secret either way.
     with get_db() as conn:
-        conn.execute(
+        claimed = conn.execute(
             "UPDATE enrollment_tokens SET status = 'used', device_id = ?, "
-            "used_at = ? WHERE token = ?",
-            (device_id, _now_iso(), req.token),
-        )
+            "used_at = ?, used_by_ip = ? WHERE token = ? AND status = 'pending'",
+            (device_id, _now_iso(), request.client.host if request.client else "",
+             req.token),
+        ).rowcount
+        if claimed:
+            conn.execute(
+                "UPDATE enrollment_tokens SET status = 'superseded' "
+                "WHERE node_name = ? AND status = 'used' AND token != ?",
+                (node_name, req.token),
+            )
+    if not claimed:
+        raise HTTPException(409, "Enrollment token has already been used")
+    device_secret = issue_device_secret(device_id)
 
     # Get the cert fingerprint so the client can pin it
     tls_cfg = CONFIG.get("tls", {})
@@ -1790,6 +1976,9 @@ async def enroll_node(req: EnrollRequest):
     return {
         "status": "enrolled",
         "device_id": device_id,
+        # Shown exactly once. The client sends it as "Authorization: Bearer ..."
+        # on every later call; the Lighthouse keeps only its hash.
+        "device_secret": device_secret,
         "node_name": node_name,
         "cert_fingerprint": fingerprint,
         "lighthouse_public": CONFIG.get("server_url", ""),
@@ -1797,7 +1986,8 @@ async def enroll_node(req: EnrollRequest):
     }
 
 @app.post("/api/v1/heartbeat")
-async def heartbeat(req: HeartbeatRequest):
+async def heartbeat(req: HeartbeatRequest, caller: str | None = Depends(authenticate)):
+    _require_self(caller, req.device_id)
     # Perform database updates and queries first
     with get_db() as conn:
         result = conn.execute(
@@ -1890,7 +2080,7 @@ async def heartbeat(req: HeartbeatRequest):
     }
 
 @app.get("/api/v1/peers")
-async def list_peers():
+async def list_peers(caller: str | None = Depends(authenticate)):
     with get_db() as conn:
         rows = conn.execute("""
             SELECT p.*, e.node_name AS hostname
@@ -1913,7 +2103,7 @@ async def list_peers():
     return {"peers": peers, "count": len(peers)}
 
 @app.get("/api/v1/discovery/config")
-async def discovery_config():
+async def discovery_config(caller: str | None = Depends(authenticate)):
     """Return discovery settings and online peer info for LAN discovery."""
     disc = CONFIG.get("discovery", {})
     local_url = CONFIG.get("local_server_url", "")
@@ -1949,7 +2139,7 @@ async def discovery_config():
     }
 
 @app.get("/api/v1/vault/public-key")
-async def get_vault_public_key():
+async def get_vault_public_key(caller: str | None = Depends(authenticate)):
     """
     Return the Vault's ML-KEM-1024 public key so clients can perform
     encapsulation locally. The Lighthouse never sees the shared secret.
@@ -1973,7 +2163,8 @@ async def get_vault_public_key():
 
 
 @app.post("/api/v1/handshake/client-encap")
-async def client_encap_handshake(req: ClientEncapHandshakeRequest):
+async def client_encap_handshake(req: ClientEncapHandshakeRequest,
+                                 caller: str | None = Depends(authenticate)):
     """
     v0.5.0 — Client-side encapsulation handshake.
 
@@ -1983,6 +2174,7 @@ async def client_encap_handshake(req: ClientEncapHandshakeRequest):
     active flows (e.g. SSH). Real PSK rotation is handled on schedule by
     key_rotation_thread.
     """
+    _require_self(caller, req.client_device_id)
     with get_db() as conn:
         client = conn.execute(
             "SELECT * FROM peers WHERE device_id = ?", (req.client_device_id,)
@@ -2076,7 +2268,8 @@ async def client_encap_handshake(req: ClientEncapHandshakeRequest):
     return _response(psk, request_id)
 
 @app.post("/api/v1/handshake/initiate")
-async def initiate_handshake(req: HandshakeInitRequest):
+async def initiate_handshake(req: HandshakeInitRequest,
+                             caller: str | None = Depends(authenticate)):
     """
     Client requests a KEM handshake with the Vault.
     Lighthouse encapsulates against Vault's public key, derives the PSK via
@@ -2084,6 +2277,7 @@ async def initiate_handshake(req: HandshakeInitRequest):
     ciphertext + same HKDF info to the Vault over UART so the Vault re-derives
     the identical PSK, and returns the PSK to the client over TLS.
     """
+    _require_self(caller, req.client_device_id)
     with get_db() as conn:
         client = conn.execute(
             "SELECT * FROM peers WHERE device_id = ?", (req.client_device_id,)
@@ -2167,14 +2361,21 @@ async def initiate_handshake(req: HandshakeInitRequest):
 
 
 @app.get("/api/v1/handshake/status/{request_id}")
-async def handshake_status(request_id: str):
+async def handshake_status(request_id: str, caller: str | None = Depends(authenticate)):
     with get_db() as conn:
         row = conn.execute(
             "SELECT * FROM handshakes WHERE request_id = ?", (request_id,)
         ).fetchone()
     if not row:
         raise HTTPException(404, "Handshake not found")
-    return dict(row)
+    result = dict(row)
+    # The PSK goes only to the device the handshake was for. An unauthenticated
+    # legacy caller gets the status but never the key.
+    if caller is None or caller != row["client_device_id"]:
+        if caller is not None:
+            raise HTTPException(404, "Handshake not found")
+        result.pop("quantum_psk", None)
+    return result
 
 
 @app.get("/api/v1/health")
@@ -2221,7 +2422,7 @@ async def tls_fingerprint():
     }
 
 @app.get("/api/v1/rotation/status")
-async def rotation_status():
+async def rotation_status(caller: str | None = Depends(authenticate)):
     """Check key rotation configuration and last rotation info."""
     rotation_hours = CONFIG["pqc"].get("key_rotation_hours", 0)
 
@@ -2245,8 +2446,10 @@ async def rotation_status():
 
 
 @app.post("/api/v1/rotation/trigger")
-async def trigger_rotation():
-    """Manually trigger a key rotation cycle."""
+async def trigger_rotation(request: Request):
+    """Manually trigger a key rotation cycle. Only from the Lighthouse itself."""
+    if not _is_localhost(request):
+        raise HTTPException(403, "Key rotation can only be triggered on the Lighthouse host")
     if oqs is None:
         raise HTTPException(500, "liboqs not available")
 
@@ -2546,7 +2749,7 @@ def _compute_nat_pairing(
 
 
 @app.post("/api/v1/mesh/request")
-async def mesh_request(req: MeshHandshakeRequest):
+async def mesh_request(req: MeshHandshakeRequest, caller: str | None = Depends(authenticate)):
     """
     v0.6.0 — Initiate a mesh tunnel between two clients.
 
@@ -2554,6 +2757,9 @@ async def mesh_request(req: MeshHandshakeRequest):
     The Lighthouse performs KEM encap against the Vault to generate a quantum PSK,
     then stores the tunnel metadata for both peers to pick up.
     """
+    _require_self(caller, req.initiator_device_id)
+    if req.initiator_device_id == req.target_device_id:
+        raise HTTPException(400, "Cannot open a mesh tunnel to yourself")
     with get_db() as conn:
         initiator = conn.execute(
             "SELECT * FROM peers WHERE device_id = ?", (req.initiator_device_id,)
@@ -2706,7 +2912,7 @@ async def mesh_request(req: MeshHandshakeRequest):
     }
 
 @app.post("/api/v1/mesh/accept")
-async def mesh_accept(req: MeshAcceptRequest):
+async def mesh_accept(req: MeshAcceptRequest, caller: str | None = Depends(authenticate)):
     """
     v0.6.0 — Target peer accepts a mesh tunnel request.
 
@@ -2719,6 +2925,7 @@ async def mesh_accept(req: MeshAcceptRequest):
             "SELECT * FROM mesh_tunnels WHERE request_id = ?", (req.request_id,)
         ).fetchone()
 
+    _require_self(caller, req.acceptor_device_id)
     if not tunnel:
         raise HTTPException(404, "Mesh tunnel request not found")
     if tunnel["target_id"] != req.acceptor_device_id:
@@ -2834,7 +3041,8 @@ async def mesh_accept(req: MeshAcceptRequest):
     }
 
 @app.get("/api/v1/mesh/status/{request_id}")
-async def mesh_status(request_id: str, device_id: str = None):
+async def mesh_status(request_id: str, device_id: str = None,
+                      caller: str | None = Depends(authenticate)):
     """Check the status of a mesh tunnel and get peer info once accepted.
     Phase 4: If device_id is provided, return the OTHER side's candidates
     as peer_candidates (so both initiator and target get the right data).
@@ -2846,6 +3054,18 @@ async def mesh_status(request_id: str, device_id: str = None):
         ).fetchone()
 
     if not tunnel:
+        raise HTTPException(404, "Mesh tunnel not found")
+
+    # Only the two ends of a tunnel may see it — this response carries the
+    # mesh PSK. Anyone else gets the same 404 as a tunnel that doesn't exist.
+    if caller is not None:
+        if caller not in (tunnel["initiator_id"], tunnel["target_id"]):
+            raise HTTPException(404, "Mesh tunnel not found")
+        if device_id and device_id != caller:
+            raise HTTPException(403, "device_id does not match the authenticated device")
+        device_id = caller
+    elif not device_id or device_id not in (tunnel["initiator_id"], tunnel["target_id"]):
+        # legacy caller: must at least name one of the two ends
         raise HTTPException(404, "Mesh tunnel not found")
 
     result = {
@@ -2899,7 +3119,8 @@ async def mesh_status(request_id: str, device_id: str = None):
     return result
 
 @app.get("/api/v1/mesh/pending/{device_id}")
-async def mesh_pending(device_id: str):
+async def mesh_pending(device_id: str, caller: str | None = Depends(authenticate)):
+    _require_self(caller, device_id)
     """Return all pending mesh tunnel requests targeting this device."""
     with get_db() as conn:
         rows = conn.execute(
@@ -2928,8 +3149,9 @@ async def mesh_pending(device_id: str):
 
 
 @app.get("/api/v1/mesh/tunnels/{device_id}")
-async def mesh_tunnels(device_id: str):
+async def mesh_tunnels(device_id: str, caller: str | None = Depends(authenticate)):
     """List all active mesh tunnels for a device."""
+    _require_self(caller, device_id)
     with get_db() as conn:
         rows = conn.execute(
             "SELECT * FROM mesh_tunnels "
@@ -2955,10 +3177,12 @@ async def mesh_tunnels(device_id: str):
     return {"tunnels": tunnels, "count": len(tunnels)}
 
 @app.post("/api/v1/mesh/update-candidates")
-async def mesh_update_candidates(req: MeshUpdateCandidatesRequest):
+async def mesh_update_candidates(req: MeshUpdateCandidatesRequest,
+                                 caller: str | None = Depends(authenticate)):
     """Phase 4 M4: Allow a client to push fresh candidate data for an existing
     active tunnel. The other peer picks up the new candidates on next status poll.
     """
+    _require_self(caller, req.device_id)
     with get_db() as conn:
         tunnel = conn.execute(
             "SELECT * FROM mesh_tunnels WHERE request_id = ? AND status = 'active'",
@@ -3017,7 +3241,7 @@ async def mesh_update_candidates(req: MeshUpdateCandidatesRequest):
     }
 
 @app.post("/api/v1/mesh/cleanup-orphan")
-async def mesh_cleanup_orphan(request: Request):
+async def mesh_cleanup_orphan(request: Request, caller: str | None = Depends(authenticate)):
     """Allow a client to request deletion of a tunnel it doesn't have locally.
     This prevents phantom 'active' records from blocking auto-mesh forever.
     Only the initiator or target of a tunnel can request its deletion.
@@ -3028,6 +3252,7 @@ async def mesh_cleanup_orphan(request: Request):
 
     if not device_id or not request_id:
         raise HTTPException(400, "device_id and request_id required")
+    _require_self(caller, device_id)
 
     with get_db() as conn:
         tunnel = conn.execute(
@@ -3125,7 +3350,7 @@ def _cleanup_stale_mesh_tunnels() -> None:
 
 
 @app.post("/api/v1/kem-relay/send")
-async def kem_relay_send(req: PeerKEMRelayMessage):
+async def kem_relay_send(req: PeerKEMRelayMessage, caller: str | None = Depends(authenticate)):
     """
     v0.9.0 — Relay a KEM handshake message to another peer.
 
@@ -3137,6 +3362,9 @@ async def kem_relay_send(req: PeerKEMRelayMessage):
     which are useless without the corresponding private key. The shared secret
     is never transmitted and cannot be derived by the relay.
     """
+    _require_self(caller, req.sender_device_id)
+    if len(req.payload) > 16384:
+        raise HTTPException(413, "KEM relay payload too large")
     # Verify both peers are registered
     with get_db() as conn:
         sender = conn.execute(
@@ -3168,7 +3396,7 @@ async def kem_relay_send(req: PeerKEMRelayMessage):
 
 
 @app.get("/api/v1/kem-relay/poll/{device_id}")
-async def kem_relay_poll(device_id: str):
+async def kem_relay_poll(device_id: str, caller: str | None = Depends(authenticate)):
     """
     v0.9.0 — Poll for pending KEM relay messages.
 
@@ -3176,6 +3404,7 @@ async def kem_relay_poll(device_id: str):
     Clients call this periodically when they have active mesh tunnels
     with remote peers that need KEM exchange.
     """
+    _require_self(caller, device_id)
     # Clean up expired messages while we're here
     _kem_relay_cleanup()
 
@@ -3211,6 +3440,11 @@ def main():
         "node_name", nargs="?", default=None,
         help="Node name for add-node / revoke-node",
     )
+    parser.add_argument(
+        "--reissue", action="store_true",
+        help="add-node: issue a new key for an already-enrolled node "
+             "(keeps its VPN address; the old credentials stop working once it is used)",
+    )
     args = parser.parse_args()
 
     global CONFIG
@@ -3236,15 +3470,15 @@ def main():
 
         # Check if already enrolled
         with get_db() as conn:
-            existing = conn.execute(
-                "SELECT * FROM enrollment_tokens WHERE node_name = ?",
-                (node_name,),
+            enrolled = conn.execute(
+                "SELECT device_id FROM enrollment_tokens "
+                "WHERE node_name = ? AND status = 'used'", (node_name,),
             ).fetchone()
-
-        if existing and existing["status"] == "used":
+        if enrolled and not args.reissue:
             print(f"\n  Node '{node_name}' is already enrolled "
-                  f"(device_id: {existing['device_id']})")
-            print(f"  To re-enroll: python lighthouse.py revoke-node {node_name}")
+                  f"(device_id: {enrolled['device_id']})")
+            print(f"  New key, same VPN address:  lighthouse add-node {node_name} --reissue")
+            print(f"  Remove it completely:       lighthouse revoke-node {node_name}")
             sys.exit(1)
 
         # Generate a one-time token with 15-minute expiry
@@ -3274,6 +3508,15 @@ def main():
         key_data = {"t": token, "p": public_url}
         if local_url:
             key_data["l"] = local_url
+        # The certificate fingerprint travels inside the key, so the client can
+        # pin the Lighthouse from its very first request instead of trusting
+        # whatever certificate answers during enrollment.
+        tls_cfg = CONFIG.get("tls", {})
+        fp = tls_cfg.get("cert_fingerprint", "")
+        if not fp and tls_cfg.get("cert_file") and Path(tls_cfg["cert_file"]).exists():
+            fp = get_cert_fingerprint(tls_cfg["cert_file"])
+        if fp:
+            key_data["f"] = fp
         enrollment_key = "ct_" + base64.urlsafe_b64encode(
             json.dumps(key_data, separators=(",", ":")).encode()
         ).decode().rstrip("=")
@@ -3305,7 +3548,7 @@ def main():
             rows = conn.execute(
                 "SELECT node_name, device_id, status, created_at, "
                 "expires_at, used_at "
-                "FROM enrollment_tokens ORDER BY created_at"
+                "FROM enrollment_tokens WHERE status != 'superseded' ORDER BY created_at"
             ).fetchall()
 
         if not rows:
@@ -3323,6 +3566,10 @@ def main():
                     "mesh": prow["mesh_address"] or "—",
                     "last_seen": prow["last_seen"] or 0,
                 }
+
+        with get_db() as conn:
+            authed = {r["device_id"]: r["last_used"] for r in conn.execute(
+                "SELECT device_id, last_used FROM device_secrets").fetchall()}
 
         now = time.time()
         peer_timeout = CONFIG.get("peer_timeout", 120)
@@ -3375,6 +3622,13 @@ def main():
                 icon = "?"
                 info = status
 
+            if status == "used":
+                if device_id not in authed:
+                    info += "  auth=NO (re-enroll: add-node --reissue)"
+                elif authed[device_id] is None:
+                    info += "  auth=issued, not used yet"
+                else:
+                    info += "  auth=yes"
             print(f"  {icon} {name:<16} {status:<12} {device_id:<18} {info_entry['vpn']:<16} {info_entry['mesh']:<16} {info}")
         print()
         return
@@ -3408,6 +3662,7 @@ def main():
             )
 
             if device_id:
+                conn.execute("DELETE FROM device_secrets WHERE device_id = ?", (device_id,))
                 # Look up the peer's WireGuard pubkey before deleting
                 peer_row = conn.execute(
                     "SELECT wireguard_pubkey FROM peers WHERE device_id = ?",
@@ -3535,6 +3790,14 @@ def main():
     global _lighthouse_start_time
     _lighthouse_start_time = time.time()
 
+    if CONFIG["security"].get("allow_unauthenticated_lan"):
+        log.warning("SECURITY: allow_unauthenticated_lan is ON — devices that have not "
+                    "re-enrolled can still connect from LAN/VPN addresses. Internet "
+                    "callers always need credentials. Re-enroll every node "
+                    "(add-node <name> --reissue), then set it to false in config.yaml.")
+    else:
+        log.info("SECURITY: every API call requires device credentials")
+
     # Reset ALL peer status so stale last_seen doesn't cause false positives
     reset_peer_status_on_startup()
 
@@ -3588,4 +3851,4 @@ def main():
     )
 
 if __name__ == "__main__":
-    main()
+    main()

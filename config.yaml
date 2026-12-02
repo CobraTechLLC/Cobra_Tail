@@ -14,7 +14,9 @@
 #   https://myvpn.duckdns.org:8443
 #   http://YOUR_PUBLIC_IP:8443
 #
-server_url: "https://<ROUTER_IPV4>:<external_port#>"
+# Prefer a dynamic DNS name over a raw IP: home IPs change, and
+# every enrolled device has this URL saved.
+server_url: "https://<ROUTER_IPV4_or_DDNS_NAME>:<external_port#>"
 
 # The LAN-local URL for clients on the same network.
 # Clients try this first — if it responds, they skip the
@@ -49,6 +51,26 @@ tls:
 
   # Subject name for the self-signed cert
   cert_subject: "The Lighthouse"
+
+# ─── Security ────────────────────────────────────────────────
+# Every device is issued a secret when it enrolls and must send
+# it on every API call ("Authorization: Bearer ..."). The
+# Lighthouse keeps only a hash of it.
+#
+# allow_unauthenticated_lan is ONLY for upgrading an existing
+# network: while it is true, devices enrolled before device
+# secrets existed can still connect, but only from LAN/VPN
+# addresses — internet callers always need a secret. Re-enroll
+# each old device with:
+#   sudo lighthouse add-node <name> --reissue
+# then check `sudo lighthouse list-nodes` shows auth=yes for all,
+# set this to false and restart.
+#
+# NOTE: if this whole section is missing (configs written before
+# this version), the Lighthouse starts in migration mode (true).
+# New installs should leave it false.
+security:
+  allow_unauthenticated_lan: false
 
 # ─── Vault UART Link ────────────────────────────────────────
 # The Pi Zero 2 W (Vault) connects to the Pi 4 via GPIO UART.
@@ -153,6 +175,9 @@ max_clients: 25
 #
 mesh:
   enabled: true
+
+  # Private range for mesh peer-to-peer tunnel addresses
+  address_pool: "10.200.0.0/24"
 
   # WireGuard listen port for mesh peer tunnels (separate from server tunnel)
   # Forward this port (UDP) on your router for remote mesh peers

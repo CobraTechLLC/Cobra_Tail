@@ -77,6 +77,7 @@ IDENTITY_PATH = DATA_DIR / "node_identity.json"
 IDENTITY_BACKUP_PATH = DATA_DIR / "identity_backup.json"
 MESH_PEERS_PATH = DATA_DIR / "mesh_peers.json"
 CERT_FINGERPRINT_PATH = CONFIG_DIR / "cert_fingerprint"
+DEVICE_SECRET_PATH = CONFIG_DIR / "device_secret"
 
 # ─── Script Paths ────────────────────────────────────────────────────────────
 CLIENT_SCRIPT = BIN_DIR / "client.py"
@@ -729,6 +730,7 @@ def decode_enrollment_key(key_input: str) -> dict | None:
             "token": data.get("t", ""),
             "public_url": data.get("p", ""),
             "local_url": data.get("l", ""),
+            "fingerprint": data.get("f", ""),
         }
     except Exception:
         return None
@@ -758,16 +760,23 @@ def enrollment_wizard():
         token = decoded["token"]
         public_url = decoded["public_url"]
         local_url = decoded["local_url"]
+        fingerprint = decoded.get("fingerprint", "")
 
         print()
         print(f"  {GREEN}Enrollment key decoded:{RESET}")
         print(f"    Public URL: {public_url}")
         if local_url:
             print(f"    LAN URL:    {local_url}")
+        if fingerprint:
+            print(f"    Cert pin:   {fingerprint[:16]}...")
+        else:
+            print(f"    {YELLOW}No certificate fingerprint in this key — the first certificate")
+            print(f"    seen will be trusted. Only enroll on a network you trust.{RESET}")
         print()
     else:
         # Not a smart key — treat as a raw token and ask for URLs manually
         token = key_input
+        fingerprint = ""
         print()
         print(f"  {DIM}That looks like a raw token. Enter the Lighthouse URLs:{RESET}")
         print()
@@ -792,6 +801,10 @@ def enrollment_wizard():
         if local_url and not local_url.startswith("https://"):
             print(f"  {YELLOW}Adding https:// prefix{RESET}")
             local_url = f"https://{local_url}"
+
+        print()
+        print(f"  {DIM}Certificate fingerprint (on the Lighthouse: lighthouse show-fingerprint).{RESET}")
+        fingerprint = input(f"  Fingerprint (Enter to trust on first use): ").strip()
 
     # Try to reach the Lighthouse — smart URL selection
     print(f"  Connecting to Lighthouse...")
@@ -824,9 +837,10 @@ def enrollment_wizard():
     print()
 
     python = get_python()
+    pin_args = ["--cert-fingerprint", fingerprint] if fingerprint else []
     cmd = [python, str(CLIENT_SCRIPT), "enroll",
            "--token", token,
-           "--lighthouse-public", public_url]
+           "--lighthouse-public", public_url] + pin_args
 
     # If we're enrolling via LAN URL, we need to pass it as the reachable URL
     # but still save the public URL for remote access
@@ -836,7 +850,7 @@ def enrollment_wizard():
         # contain both URLs from its config
         cmd = [python, str(CLIENT_SCRIPT), "enroll",
                "--token", token,
-               "--lighthouse-public", enroll_url]
+               "--lighthouse-public", enroll_url] + pin_args
 
     result = subprocess.run(cmd, text=True)
 
@@ -1331,6 +1345,7 @@ def settings_menu():
                         ENROLLMENT_PATH, STATE_PATH, IDENTITY_PATH,
                         IDENTITY_BACKUP_PATH, MESH_PEERS_PATH,
                         CERT_FINGERPRINT_PATH,
+                        DEVICE_SECRET_PATH,
                         COBRATAIL_DIR / "client_id",
                         COBRATAIL_DIR / "wg_quantum.conf",
                         COBRATAIL_DIR / "wg_mesh.conf",
@@ -1621,6 +1636,44 @@ def main_menu():
             break
 
 
+def _lighthouse_session(enrollment: dict):
+    """A requests session pinned to the Lighthouse certificate and carrying this
+    device's credentials — the same rules client.py follows. None (with a
+    message) if that can't be done safely."""
+    import requests
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    fp = (enrollment.get("cert_fingerprint", "") or "").lower().replace(":", "")
+    if not fp:
+        print(f"  {RED}No pinned certificate on file — not contacting the Lighthouse.{RESET}")
+        print(f"  {DIM}Re-enroll with a current enrollment key.{RESET}")
+        return None
+    try:
+        secret = DEVICE_SECRET_PATH.read_text().strip()
+    except PermissionError:
+        print(f"  {YELLOW}The device credentials are readable by root only.{RESET}")
+        print(f"  {DIM}Re-run with: sudo cobra{RESET}")
+        return None
+    except OSError:
+        secret = ""
+
+    class _Pinned(requests.adapters.HTTPAdapter):
+        def init_poolmanager(self, *a, **kw):
+            kw["assert_fingerprint"] = fp
+            return super().init_poolmanager(*a, **kw)
+
+        def send(self, request, **kw):
+            kw["verify"] = False
+            return super().send(request, **kw)
+
+    s = requests.Session()
+    s.mount("https://", _Pinned())
+    if secret:
+        s.headers["Authorization"] = f"Bearer {secret}"
+    return s
+
+
 def show_mesh_peers():
     """Display all known peers from the Lighthouse with online/offline state.
     Annotates peers that have an active mesh tunnel with handshake health."""
@@ -1645,6 +1698,11 @@ def show_mesh_peers():
         pause()
         return
 
+    session = _lighthouse_session(enrollment)
+    if session is None:
+        pause()
+        return
+
     # Prefer LAN URL, fall back to public
     peers = None
     last_err = None
@@ -1652,7 +1710,10 @@ def show_mesh_peers():
         if not url:
             continue
         try:
-            resp = requests.get(f"{url}/api/v1/peers", verify=False, timeout=8)
+            resp = session.get(f"{url}/api/v1/peers", timeout=8)
+            if resp.status_code == 401:
+                last_err = "credentials refused — re-enroll this device"
+                continue
             if resp.status_code == 200:
                 peers = resp.json().get("peers", [])
                 break
@@ -1835,4 +1896,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()

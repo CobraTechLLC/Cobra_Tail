@@ -387,6 +387,13 @@ def generate_config(
           cert_days: 365
           cert_subject: "The Lighthouse"
 
+        # ─── Security ────────────────────────────────────────────────
+        # Every device must present the secret it was issued at
+        # enrollment. Only set allow_unauthenticated_lan to true while
+        # upgrading devices enrolled by an older version.
+        security:
+          allow_unauthenticated_lan: false
+
         # ─── Vault UART Link ────────────────────────────────────────
         vault_uart:
           enabled: true
