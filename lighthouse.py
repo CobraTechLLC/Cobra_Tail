@@ -1282,6 +1282,7 @@ RATE_LIMIT_RULES = {
     "/api/v1/mesh/request":       (10, 60),    # 10 per minute
     "/api/v1/mesh/accept":        (10, 60),    # 10 per minute
     "/api/v1/kem-relay/send":     (30, 60),    # 30 per minute (chatty)
+    "/api/v1/auth/claim":         (5, 300),    # 5 per 5 minutes
 }
 
 def _check_rate_limit(key: str, path: str) -> bool:
@@ -1577,10 +1578,26 @@ async def require_device(caller: str | None = Depends(authenticate)) -> str:
     return caller
 
 
+def _has_secret(device_id: str) -> bool:
+    with get_db() as conn:
+        return conn.execute("SELECT 1 FROM device_secrets WHERE device_id = ?",
+                            (device_id,)).fetchone() is not None
+
+
 def _require_self(caller: str | None, claimed: str) -> None:
-    """Refuse a request that names a device other than the authenticated one."""
-    if caller is not None and caller != claimed:
-        raise HTTPException(403, "device_id does not match the authenticated device")
+    """Refuse a request that names a device other than the authenticated one.
+
+    An unauthenticated (legacy) caller may still act for a device only while
+    that device has no secret. Once a device holds one, nothing can speak for
+    it without it — so each device is fully protected the moment it gets its
+    secret, even with migration mode still on for the others.
+    """
+    if caller is not None:
+        if caller != claimed:
+            raise HTTPException(403, "device_id does not match the authenticated device")
+    elif claimed and _has_secret(claimed):
+        raise HTTPException(401, "This device has credentials — send them",
+                            headers={"WWW-Authenticate": "Bearer"})
 
 
 # Failed credentials are counted per source address; past the limit the
@@ -1808,6 +1825,16 @@ async def register_device(req: RegisterRequest, caller: str | None = Depends(aut
             (req.device_id,),
         ).fetchone()
 
+    # Without credentials, nobody may swap an existing device's WireGuard key:
+    # that is how a device would be hijacked, and the hijacked tunnel could
+    # then claim the device's secret through /auth/claim.
+    if (caller is None and existing is not None and existing["wireguard_pubkey"]
+            and req.wireguard_public_key
+            and existing["wireguard_pubkey"] != req.wireguard_public_key):
+        log.warning(f"AUTH: refused unauthenticated WireGuard key change for {req.device_id}")
+        raise HTTPException(403, "Changing this device's keys needs credentials — "
+                                 "re-enroll it (lighthouse add-node <name> --reissue)")
+
     is_first_registration = existing is None
     wg_pubkey_changed = (
         existing is not None
@@ -1900,12 +1927,87 @@ async def register_device(req: RegisterRequest, caller: str | None = Depends(aut
         "server_public_key": server_pubkey,
         "server_endpoint": f"{CONFIG['server_url'].split('://')[1].split(':')[0]}:{CONFIG['wireguard']['listen_port']}",
         "local_endpoint": local_wg_endpoint,
+        "server_vpn_address": CONFIG["wireguard"].get("server_address", "10.100.0.1/24").split("/")[0],
         "dns": CONFIG["wireguard"].get("dns", []),
         "discovery": CONFIG.get("discovery", {}),
         "lighthouse_restarted": (time.time() - _lighthouse_start_time) < 180,
         "wstunnel_enabled": CONFIG.get("wstunnel", {}).get("enabled", False),
         "wstunnel_port": CONFIG.get("wstunnel", {}).get("listen_port", 443),
     }
+
+def _wg_peer_for_ip(ip: str) -> str | None:
+    """The WireGuard public key that owns `ip` on the server interface, read
+    from the kernel. None if it can't be determined (fail closed)."""
+    iface = CONFIG["wireguard"]["interface"]
+    for cmd in (["wg", "show", iface, "allowed-ips"],
+                ["sudo", "-n", "wg", "show", iface, "allowed-ips"]):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if out.returncode != 0:
+            continue
+        addr = ipaddress.ip_address(ip)
+        for line in out.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            for net in parts[1:]:
+                try:
+                    if addr in ipaddress.ip_network(net, strict=False) and \
+                            ipaddress.ip_network(net, strict=False).prefixlen == addr.max_prefixlen:
+                        return parts[0]
+                except ValueError:
+                    pass
+        return None
+    return None
+
+
+@app.post("/api/v1/auth/claim")
+async def claim_device_secret(request: Request):
+    """Give an already-enrolled device its secret without re-enrolling it.
+
+    Proof of identity is WireGuard itself: the call must arrive *through the
+    tunnel*, from the device's own VPN address, and the kernel must confirm
+    that address belongs to the WireGuard key on record for that device. A
+    packet can only come from that address inside the tunnel if it was sealed
+    with that device's WireGuard private key, and a TCP connection can't be
+    completed by someone merely forging the address on the LAN — the replies
+    go down the tunnel to the real device.
+
+    One-shot: a device that already has a secret can't claim again (that
+    takes add-node --reissue), so a later impostor gains nothing.
+    """
+    src = request.client.host if request.client else ""
+    try:
+        pool = ipaddress.ip_network(CONFIG["wireguard"]["address_pool"], strict=False)
+        in_tunnel = ipaddress.ip_address(src) in pool
+    except ValueError:
+        in_tunnel = False
+    if not in_tunnel:
+        raise HTTPException(403, "Claim only works through the VPN tunnel")
+
+    with get_db() as conn:
+        peer = conn.execute(
+            "SELECT p.device_id, p.wireguard_pubkey FROM peers p "
+            "JOIN enrollment_tokens e ON e.device_id = p.device_id AND e.status = 'used' "
+            "WHERE p.device_type = 'client' AND p.vpn_address = ?", (src,),
+        ).fetchone()
+    if not peer or not peer["wireguard_pubkey"]:
+        raise HTTPException(404, "No enrolled device at this VPN address")
+    if _has_secret(peer["device_id"]):
+        raise HTTPException(409, "This device already has credentials")
+
+    live_key = _wg_peer_for_ip(src)
+    if not live_key or live_key != peer["wireguard_pubkey"]:
+        log.warning(f"AUTH: claim from {src} refused — WireGuard key does not match "
+                    f"{peer['device_id']} (or wg could not be read)")
+        raise HTTPException(403, "WireGuard identity does not match this device")
+
+    secret = issue_device_secret(peer["device_id"])
+    log.info(f"AUTH: {peer['device_id']} claimed its device secret through the tunnel ({src})")
+    return {"device_id": peer["device_id"], "device_secret": secret}
+
 
 @app.post("/api/v1/enroll")
 async def enroll_node(req: EnrollRequest, request: Request):

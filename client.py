@@ -4799,6 +4799,10 @@ class QuantumVPNService:
                 if tunnel_up and handshake_ok:
                     self.connected = True
                     self._connected_at = time.time()
+                    self._server_vpn_ip = reg_result.get("server_vpn_address") or "10.100.0.1"
+                    if not load_device_secret():
+                        threading.Thread(target=self._claim_device_secret,
+                                         daemon=True, name="claim-secret").start()
 
                     # Step 6: Once tunnel is up with full routing (remote/public mode),
                     # switch Lighthouse URL to the VPN-internal address.
@@ -4990,6 +4994,61 @@ class QuantumVPNService:
             f"Connection lost — reconnect scheduled in {self._reconnect_delay:.0f}s "
             f"(attempt #{self._consecutive_failures})"
         )
+
+    def _claim_device_secret(self) -> None:
+        """Pick up this device's credentials without re-enrolling.
+
+        Devices enrolled before credentials existed have none. Once the
+        WireGuard tunnel is up, ask the Lighthouse for them *through the
+        tunnel*: the Lighthouse checks that the call came from this device's
+        VPN address under this device's WireGuard key, which only this device
+        can produce. The request itself is pinned to the Lighthouse cert.
+        """
+        global _session
+        if not CERT_FINGERPRINT:
+            log.warning("Cannot claim device credentials: no pinned certificate")
+            return
+        api_port = 8443
+        if self.local_url:
+            try:
+                api_port = int(self.local_url.rstrip("/").split(":")[-1])
+            except (ValueError, IndexError):
+                pass
+        url = f"https://{getattr(self, '_server_vpn_ip', '10.100.0.1')}:{api_port}/api/v1/auth/claim"
+        claim = create_pinned_session(CERT_FINGERPRINT, device_secret="")
+        for attempt in range(6):                 # routes can take a moment to settle
+            time.sleep(3 if attempt == 0 else 10)
+            if load_device_secret():
+                return
+            try:
+                r = claim.post(url, timeout=10)
+            except requests.exceptions.SSLError:
+                log.error("Credential claim aborted: certificate mismatch on the tunnel address")
+                return
+            except Exception as e:
+                log.debug(f"Credential claim attempt {attempt + 1}: {e}")
+                continue
+            if r.status_code == 200:
+                data = r.json()
+                if data.get("device_id") != get_client_id():
+                    log.error("Credential claim returned another device's id — ignored")
+                    return
+                save_device_secret(data["device_secret"])
+                _session = create_pinned_session(CERT_FINGERPRINT)
+                log.info("Device credentials claimed through the tunnel — "
+                         "this device now authenticates every Lighthouse call")
+                return
+            if r.status_code == 409:
+                log.error("Lighthouse says this device already has credentials, but none "
+                          "are on file here. Re-enroll it: lighthouse add-node <name> --reissue")
+                return
+            if r.status_code in (403, 404):
+                log.warning(f"Credential claim refused ({r.status_code}): "
+                            f"{r.json().get('detail', '') if r.content else ''}")
+                return
+            if r.status_code == 405:
+                return                              # Lighthouse too old for claims
+        log.warning("Could not claim device credentials through the tunnel; will retry on next connect")
 
     def _try_auto_heal_fingerprint(self) -> None:
         """Report — but never accept — a changed Lighthouse certificate.
