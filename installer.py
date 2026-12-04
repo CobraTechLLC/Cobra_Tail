@@ -71,6 +71,26 @@ def _fetch_version() -> str:
 
 VERSION = _fetch_version()
 
+
+def _bundled_version() -> str:
+    """Version of the files baked into THIS installer (not GitHub's)."""
+    try:
+        base = Path(sys._MEIPASS) if hasattr(sys, "_MEIPASS") else Path(__file__).parent
+        for p in (base / "payload" / "version.txt", base / "version.txt"):
+            if p.exists() and p.read_text().strip():
+                return p.read_text().strip()
+    except Exception:
+        pass
+    return "0.0.0"
+
+
+def _version_tuple(v: str) -> tuple:
+    out = []
+    for part in (v or "0").strip().split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        out.append(int(digits) if digits else 0)
+    return tuple(out)
+
 # Installation paths
 INSTALL_DIR = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / APP_NAME
 BIN_DIR = INSTALL_DIR / "bin"
@@ -267,9 +287,11 @@ def install_program_files():
     else:
         warn("oqs.dll not bundled — will attempt to build during dependency setup")
 
-    # Write version file
+    # Write version file - the version of the files just installed, which come
+    # from this installer. Writing GitHub's (possibly newer) number here made
+    # "Check for updates" believe old bundled files were already current.
     version_file = INSTALL_DIR / "version.txt"
-    version_file.write_text(VERSION)
+    version_file.write_text(_bundled_version())
 
 def install_python_packages():
     """Install required Python packages."""
@@ -771,15 +793,39 @@ def uninstall(quiet: bool = False):
 
     print()
 
-    # Stop any running service
-    info("Stopping CobraTail service...")
-    run_quiet(["taskkill", "/F", "/IM", "python.exe", "/FI",
-               f"WINDOWTITLE eq *cobra*"], timeout=10)
-
-    # Remove scheduled tasks
+    # Remove scheduled tasks FIRST, so nothing restarts the client while we
+    # stop it. (These used to be the wrong names, so start-at-logon survived.)
     info("Removing scheduled tasks...")
-    run_quiet(["schtasks", "/Delete", "/TN", "CobraVPNClient", "/F"], timeout=10)
-    run_quiet(["schtasks", "/Delete", "/TN", "CobraIdentityManager", "/F"], timeout=10)
+    for task in ("CobraTailClient", "CobraTailIdentity",          # current names
+                 "CobraVPNClient", "CobraIdentityManager"):      # older names
+        run_quiet(["powershell", "-NoProfile", "-Command",
+                   f"Stop-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue; "
+                   f"Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false "
+                   f"-ErrorAction SilentlyContinue"], timeout=20)
+
+    # Take down the WireGuard tunnels the client created
+    info("Removing VPN tunnels...")
+    wg = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WireGuard" / "wireguard.exe"
+    if wg.exists():
+        for iface in ("wg_quantum", "wg_mesh"):
+            run_quiet([str(wg), "/uninstalltunnelservice", iface], timeout=20)
+
+    # Stop EVERY process running from the install folder: the client and menu
+    # (python.exe ...\CobraTail\bin\*.py) and wstunnel.exe. The old code
+    # matched on window title, but the client has no window, so it kept
+    # running and locked the folder - you had to end it in Task Manager.
+    info("Stopping CobraTail processes...")
+    me = os.getpid()
+    parent = os.getppid()    # the .exe bootloader that launched this uninstaller
+    stop_ps = (
+        f"$d = '{INSTALL_DIR}'.ToLower(); "
+        f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne {me} -and $_.ProcessId -ne {parent} -and "
+        f"( ([string]$_.ExecutablePath).ToLower().StartsWith($d) -or "
+        f"  ([string]$_.CommandLine).ToLower().Contains($d) ) }} | "
+        f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+    )
+    run_quiet(["powershell", "-NoProfile", "-Command", stop_ps], timeout=30)
+    time.sleep(2)            # let Windows release the file handles
 
     # Remove from PATH
     info("Removing from system PATH...")
@@ -836,9 +882,21 @@ def uninstall(quiet: bool = False):
                 f.unlink(missing_ok=True)
         ok(f"Program files removed (config/data kept in {INSTALL_DIR})")
     else:
-        if INSTALL_DIR.exists():
+        for attempt in range(3):
+            if not INSTALL_DIR.exists():
+                break
             shutil.rmtree(str(INSTALL_DIR), ignore_errors=True)
-        ok("All files removed")
+            if INSTALL_DIR.exists():
+                time.sleep(2)
+                run_quiet(["powershell", "-NoProfile", "-Command", stop_ps], timeout=30)
+        if INSTALL_DIR.exists():
+            left = [str(p) for p in INSTALL_DIR.rglob("*") if p.is_file()][:5]
+            warn(f"Some files are still in use and could not be removed: {INSTALL_DIR}")
+            for f in left:
+                print(f"      {f}")
+            print(f"  {DIM}Restart Windows, then delete that folder.{RESET}")
+        else:
+            ok("All files removed")
 
     # Also clean up old .quantum_vpn if it exists
     old_dir = Path.home() / ".quantum_vpn"
@@ -985,9 +1043,22 @@ def launch_existing():
     print(f"  {DIM}Install location: {INSTALL_DIR}{RESET}")
     print()
 
-    # Always refresh program files from payload in case this is a newer build
+    # Refresh program files from the payload ONLY if this installer is newer
+    # than what's installed. It used to copy whenever the files differed, so
+    # opening CobraTail from an old installer (the desktop shortcut) silently
+    # replaced newer files from "Check for updates" with its old bundled ones.
     payload = get_payload_dir()
-    if payload.exists():
+    bundled_v = _bundled_version()
+    try:
+        installed_v = (INSTALL_DIR / "version.txt").read_text().strip()
+    except OSError:
+        installed_v = "0.0.0"
+    if _version_tuple(bundled_v) <= _version_tuple(installed_v):
+        payload = None          # installed files are as new or newer: leave them
+    elif payload.exists():
+        print(f"  {DIM}This installer is newer (v{bundled_v} > v{installed_v}) - "
+              f"updating program files{RESET}")
+    if payload is not None and payload.exists():
         updated = 0
         for filename in PAYLOAD_PY_FILES:
             src = payload / filename
@@ -1000,6 +1071,10 @@ def launch_existing():
                 except PermissionError:
                     pass
         if updated:
+            try:
+                (INSTALL_DIR / "version.txt").write_text(bundled_v)
+            except OSError:
+                pass
             print(f"  {GREEN}Updated {updated} file(s){RESET}")
             print()
 

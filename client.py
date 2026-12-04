@@ -475,6 +475,19 @@ def _report_unauthorized(resp, *args, **kwargs):
     global _last_401_log
     code = resp.status_code
     if code == 401:
+        # Say exactly what was sent, so "wrong key" and "no key" can't be confused
+        sent = (resp.request.headers.get("Authorization", "") if resp.request is not None else "")
+        if sent.lower().startswith("bearer "):
+            k = sent[7:].strip()
+            what = f"sent key #{hashlib.sha256(k.encode()).hexdigest()[:16]} (len {len(k)})"
+        else:
+            what = "sent NO key"
+        try:
+            detail = (resp.json() or {}).get("detail", "")
+        except Exception:
+            detail = ""
+        log.error(f"LIGHTHOUSE 401 on {resp.request.path_url if resp.request is not None else '?'}: "
+                  f"{what}; pid {os.getpid()}; server said: {detail}")
         _set_auth_problem("refused", AUTH_REFUSED_PAUSE)
     elif code == 429:
         try:
@@ -486,12 +499,23 @@ def _report_unauthorized(resp, *args, **kwargs):
         else:
             _set_auth_problem("ratelimited", RATE_LIMIT_PAUSE)
     elif code < 400 and resp.request is not None and \
-            resp.request.headers.get("Authorization"):
+            resp.request.headers.get("Authorization") and \
+            not _is_open_endpoint(resp.request.url):
         with _auth_lock:
             if _auth_problem["kind"]:
                 log.info("LIGHTHOUSE: credentials accepted again - resuming normal operation")
             _auth_problem["kind"] = None
     return resp
+
+
+# Endpoints that answer without checking the key: a 200 from these says
+# nothing about whether our key is good, so they must not end a pause.
+_OPEN_ENDPOINTS = ("/api/v1/health", "/api/v1/tls/fingerprint", "/api/v1/enroll")
+
+
+def _is_open_endpoint(url: str) -> bool:
+    path = (url or "").split("://", 1)[-1].split("/", 1)[-1].split("?", 1)[0]
+    return ("/" + path).rstrip("/") in _OPEN_ENDPOINTS
 
 
 class LighthousePaused(requests.exceptions.ConnectionError):
