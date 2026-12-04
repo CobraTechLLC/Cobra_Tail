@@ -1508,6 +1508,8 @@ def check_for_updates():
     updated = 0
     failed = 0
     for filename, dest_path in UPDATABLE_FILES.items():
+        if dest_path == VERSION_FILE:
+            continue        # written once, below, only if everything else worked
         print(f"  Updating {filename}...", end=" ", flush=True)
         if download_github_file(filename, dest_path):
             print(f"{GREEN}OK{RESET}")
@@ -1528,6 +1530,8 @@ def check_for_updates():
     print()
     if failed == 0:
         print(f"  {GREEN}Updated {updated} file(s) successfully.{RESET}")
+        print(f"  {YELLOW}This menu is still running the old code - close it and run "
+              f"'cobra' again after this.{RESET}")
         print()
 
         # Offer to restart the service so changes take effect immediately
