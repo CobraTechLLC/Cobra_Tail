@@ -420,6 +420,16 @@ def start_service() -> bool:
 def stop_service() -> bool:
     """Stop the client service — tears down WireGuard tunnels first, then kills ALL client processes."""
 
+    # ── Step 0: stop the start-at-logon task's running instance ──
+    # The task restarts the client when it dies (RestartCount 3, 1 min apart).
+    # Killing the process counts as a failure, so Windows started the client
+    # again a minute after "Stop" — and after "Reset all data" that was a
+    # client with no key, which got this PC locked out by the Lighthouse.
+    # Ending the task first makes Windows treat it as a deliberate stop.
+    if IS_WINDOWS:
+        run_cmd(["powershell", "-NoProfile", "-Command",
+                 f"Stop-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue"])
+
     # ── Step 1: Tear down WireGuard tunnel services BEFORE killing the process ──
     if IS_WINDOWS:
         wireguard_exe = None
@@ -439,8 +449,9 @@ def stop_service() -> bool:
                         print(f"  {GREEN}Stopped tunnel: {iface}{RESET}")
                     else:
                         stderr = (result.stderr or "").lower()
-                        if "not found" in stderr or "not installed" in stderr:
-                            pass
+                        if ("not found" in stderr or "not installed" in stderr
+                                or "does not exist" in stderr):
+                            pass        # tunnel was already down
                         else:
                             print(f"  {YELLOW}Could not stop tunnel {iface}: {result.stderr.strip()}{RESET}")
                 except Exception as e:
@@ -696,15 +707,34 @@ def _install_systemd_service(public_url: str, local_url: str):
 # ENROLLMENT WIZARD
 # =============================================================================
 
+_last_probe_reason = ""
+
+
 def probe_lighthouse(url: str) -> bool:
-    """Check if a Lighthouse is reachable (no cert pinning — pre-enrollment)."""
+    """Check if a Lighthouse is reachable (no cert pinning — pre-enrollment).
+    On failure the reason is left in _last_probe_reason."""
+    global _last_probe_reason
+    _last_probe_reason = ""
     try:
         import requests
         import urllib3
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
         resp = requests.get(f"{url}/api/v1/health", verify=False, timeout=8)
+        if resp.status_code == 429:
+            _last_probe_reason = ("reachable, but this computer is locked out after too many "
+                                  "rejected logins - wait 10 min or restart the Lighthouse, "
+                                  "and make sure no other CobraTail client is running here")
+        elif resp.status_code != 200:
+            _last_probe_reason = f"reachable, but answered HTTP {resp.status_code}"
         return resp.status_code == 200
-    except Exception:
+    except Exception as e:
+        msg = str(e)
+        if "10061" in msg or "refused" in msg.lower():
+            _last_probe_reason = "connection refused"
+        elif "timed out" in msg.lower() or "timeout" in msg.lower():
+            _last_probe_reason = "timed out"
+        else:
+            _last_probe_reason = msg[:120]
         return False
 
 
@@ -816,7 +846,7 @@ def enrollment_wizard():
             print(f"{GREEN}reachable{RESET}")
             enroll_url = local_url
         else:
-            print(f"{YELLOW}not reachable{RESET}")
+            print(f"{YELLOW}not reachable{RESET} {DIM}({_last_probe_reason}){RESET}")
 
     if not enroll_url:
         print(f"  {DIM}Trying public: {public_url}...{RESET}", end=" ", flush=True)
@@ -824,7 +854,7 @@ def enrollment_wizard():
             print(f"{GREEN}reachable{RESET}")
             enroll_url = public_url
         else:
-            print(f"{RED}not reachable{RESET}")
+            print(f"{RED}not reachable{RESET} {DIM}({_last_probe_reason}){RESET}")
             print()
             print(f"  {RED}Cannot reach Lighthouse at either URL.{RESET}")
             print(f"  Check that the Lighthouse is running and the URLs are correct.")
@@ -1332,6 +1362,15 @@ def settings_menu():
                 # Stop service
                 if get_service_status() == "running":
                     stop_service()
+                # Start-at-logon would launch a client with no enrollment and no
+                # key. Remove it; turn it back on after enrolling again.
+                try:
+                    if is_startup_enabled():
+                        disable_startup()
+                        print(f"    {DIM}Start-at-logon removed - turn it back on in Settings "
+                              f"after you enroll again.{RESET}")
+                except Exception:
+                    pass
                 # Remove only user data directories, NOT bin/ or install markers
                 # This preserves the launcher, client scripts, and .deb package state
                 for data_subdir in [CONFIG_DIR, DATA_DIR, LOG_DIR]:
@@ -1391,6 +1430,61 @@ def get_remote_version() -> str | None:
         return resp.read().decode().strip()
     except Exception:
         return None
+
+
+def fetch_github_file(filename: str) -> bytes | None:
+    """Download one repo file into memory. None on failure."""
+    try:
+        import urllib.request
+        req = urllib.request.Request(f"{GITHUB_RAW_BASE}/{filename}",
+                                     headers={"Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read()
+    except Exception as e:
+        print(f"    {RED}Failed to download {filename}: {e}{RESET}")
+        return None
+
+
+def _same_file(data: bytes, dest: Path) -> bool:
+    """True if dest already holds data (ignoring Windows vs Linux line endings)."""
+    try:
+        have = dest.read_bytes()
+    except OSError:
+        return False
+    return have.replace(b"\r\n", b"\n") == data.replace(b"\r\n", b"\n")
+
+
+def install_file_bytes(filename: str, data: bytes, dest: Path) -> bool:
+    """Validate, back up the old file, and put data in place."""
+    tmp_path = dest.with_suffix(dest.suffix + ".tmp")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if filename.endswith(".py"):
+            import ast
+            try:
+                ast.parse(data.decode("utf-8"))
+            except (SyntaxError, UnicodeDecodeError) as e:
+                print(f"    {RED}Downloaded {filename} is broken: {e}{RESET}")
+                return False
+        tmp_path.write_bytes(data)
+        if dest.exists():
+            try:
+                shutil.copy2(dest, dest.with_suffix(dest.suffix + f".bak.{int(time.time())}"))
+            except Exception:
+                pass
+        shutil.move(str(tmp_path), str(dest))
+        try:
+            os.chmod(dest, 0o755)
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        print(f"    {RED}Failed to install {filename}: {e}{RESET}")
+        try:
+            tmp_path.unlink()
+        except Exception:
+            pass
+        return False
 
 
 def download_github_file(filename: str, dest: Path) -> bool:
@@ -1467,18 +1561,39 @@ def check_for_updates():
         return
 
     print(f"  Latest version:  {remote_version}")
+    print(f"  {DIM}Comparing installed files with GitHub...{RESET}")
+
+    # Compare the real files too: a pushed change without a version bump used
+    # to be reported as "Already up to date" and never installed.
+    fetched = {}
+    for filename, dest_path in UPDATABLE_FILES.items():
+        if dest_path == VERSION_FILE:
+            continue
+        data = fetch_github_file(filename)
+        if data is None:
+            print(f"\n  {RED}Could not download {filename} from GitHub - nothing changed.{RESET}")
+            pause()
+            return
+        if not _same_file(data, dest_path):
+            fetched[filename] = data
     print()
 
-    if remote_version == local_version:
+    if remote_version == local_version and not fetched:
         print(f"  {GREEN}Already up to date.{RESET}")
         pause()
         return
 
-    print(f"  {GREEN}Update available: {local_version} → {remote_version}{RESET}")
-    print()
-    print(f"  {DIM}This will update the following files:{RESET}")
-    for filename in UPDATABLE_FILES:
+    if remote_version == local_version:
+        print(f"  {YELLOW}Same version number ({local_version}), but these files differ "
+              f"from GitHub:{RESET}")
+    else:
+        print(f"  {GREEN}Update available: {local_version} → {remote_version}{RESET}")
+        print()
+        print(f"  {DIM}Files that changed:{RESET}")
+    for filename in fetched:
         print(f"    • {filename}")
+    if not fetched:
+        print(f"    {DIM}(none - only the version number){RESET}")
     print()
     print(f"  {DIM}Note: only Python source files are updated. System packages")
     print(f"  (liboqs, wireguard-tools, etc.) still require a full .deb / .exe")
@@ -1508,10 +1623,10 @@ def check_for_updates():
     updated = 0
     failed = 0
     for filename, dest_path in UPDATABLE_FILES.items():
-        if dest_path == VERSION_FILE:
-            continue        # written once, below, only if everything else worked
+        if dest_path == VERSION_FILE or filename not in fetched:
+            continue        # version.txt is written once, below; unchanged files are skipped
         print(f"  Updating {filename}...", end=" ", flush=True)
-        if download_github_file(filename, dest_path):
+        if install_file_bytes(filename, fetched[filename], dest_path):
             print(f"{GREEN}OK{RESET}")
             updated += 1
         else:
@@ -1661,6 +1776,13 @@ def _lighthouse_session(enrollment: dict):
         return None
     except OSError:
         secret = ""
+    if not secret:
+        # A request without a key counts as a failed login on the Lighthouse;
+        # ten of them lock this computer out for everyone, the client included.
+        print(f"  {RED}This device has no key on file - not contacting the Lighthouse.{RESET}")
+        print(f"  {DIM}Enroll it (Settings -> Re-enroll), with a key from: "
+              f"lighthouse add-node <name> --reissue{RESET}")
+        return None
 
     class _Pinned(requests.adapters.HTTPAdapter):
         def init_poolmanager(self, *a, **kw):

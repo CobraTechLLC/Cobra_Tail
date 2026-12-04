@@ -276,7 +276,9 @@ _active_upnp_mappings = {}    # external_port → {"internal_port": int, "gatewa
 
 # ─── Path Monitoring (Phase 4) ───────────────────────────────────────────────
 PATH_MONITOR_INTERVAL = 15           # Check mesh handshake freshness every 15s (catch stale faster)
-HANDSHAKE_STALE_THRESHOLD = 90       # Seconds since last WG handshake before considered stale
+HANDSHAKE_STALE_THRESHOLD = 150      # Seconds since last WG handshake before considered stale.
+                                     # A healthy tunnel re-handshakes every ~120s, so 90 flagged
+                                     # good peers as stale and re-punched them for nothing.
 PATH_MONITOR_MAX_RETRIES = 5         # Max re-punch attempts before flagging for relay
 PATH_MONITOR_RETRY_DELAYS = [3, 5, 10, 15, 20]  # Delays between re-punch attempts (faster retries)
 PATH_MONITOR_COOLDOWN = 120              # Skip re-punch for 2 min after exhausting retries
@@ -366,6 +368,10 @@ class CertPinningAdapter(requests.adapters.HTTPAdapter):
         return super().init_poolmanager(*args, **kwargs)
 
     def send(self, request, **kwargs):
+        left = _auth_pause_left()
+        if left > 0:
+            raise LighthousePaused(f"Lighthouse calls paused {left:.0f}s more: {_auth_reason()}",
+                                   request=request)
         # A self-signed cert can't pass CA validation; the fingerprint is the check
         kwargs["verify"] = False
         return super().send(request, **kwargs)
@@ -394,25 +400,102 @@ def save_device_secret(secret: str) -> None:
 
 
 def load_device_secret() -> str:
+    global _secret_unreadable
     try:
-        return DEVICE_SECRET_PATH.read_text().strip()
+        secret = DEVICE_SECRET_PATH.read_text().strip()
+        _secret_unreadable = False
+        return secret
+    except PermissionError:
+        _secret_unreadable = True
+        return ""
     except (OSError, UnicodeDecodeError):
         return ""
 
 
 _last_401_log = 0.0
 
+# ─── Credential problems: stop, don't hammer ────────────────────────────────
+# The Lighthouse locks out an address after 10 rejected logins in 10 minutes,
+# and while locked out it refuses everything from that address (HTTP 429).
+# A client retrying every few seconds with a missing or wrong key used to lock
+# its own machine out over and over, and every "can't connect" message hid the
+# real reason. Now the first 401/429 pauses ALL Lighthouse calls from this
+# process for a while and says exactly why.
+AUTH_REFUSED_PAUSE = 900      # 401 - wrong/missing key: 15 min, a retry can't fix it
+AUTH_LOCKED_PAUSE = 660       # 429 lockout lasts 10 min after the last failure
+RATE_LIMIT_PAUSE = 60         # plain per-endpoint rate limit (also 429)
+_auth_problem = {"kind": None, "at": 0.0, "pause": 0}
+_auth_lock = threading.Lock()
+_secret_unreadable = False    # key file exists but this process may not read it
+
+
+def _auth_pause_left() -> float:
+    with _auth_lock:
+        if not _auth_problem["kind"]:
+            return 0.0
+        left = _auth_problem["pause"] - (time.time() - _auth_problem["at"])
+        if left <= 0:
+            _auth_problem["kind"] = None
+            return 0.0
+        return left
+
+
+def _auth_reason() -> str:
+    kind = _auth_problem["kind"]
+    if kind == "refused":
+        if _secret_unreadable:
+            return ("this process can't read the device key - run CobraTail as "
+                    "Administrator (Windows) or root (Linux)")
+        if not load_device_secret():
+            return ("this device has no key on file - enroll it ('cobra' -> enrollment, "
+                    "or on the Lighthouse: lighthouse add-node <name> --reissue)")
+        return ("the Lighthouse refused this device's key - re-enroll: on the Lighthouse "
+                "'lighthouse add-node <name> --reissue', then 'cobra' -> Settings -> Re-enroll")
+    if kind == "locked":
+        return ("this computer is locked out after too many rejected logins - it clears "
+                "10 min after the last one, or restart the Lighthouse")
+    if kind == "ratelimited":
+        return "the Lighthouse rate limit was hit - slowing down"
+    return ""
+
+
+def _set_auth_problem(kind: str, pause: int) -> None:
+    with _auth_lock:
+        new = _auth_problem["kind"] != kind
+        _auth_problem.update(kind=kind, at=time.time(), pause=pause)
+    if new:
+        why = ("so this doesn't add more failed logins" if kind != "ratelimited"
+               else "to let the rate limit reset")
+        log.error(f"LIGHTHOUSE: {_auth_reason()}. Pausing all Lighthouse calls for "
+                  f"{max(1, pause // 60)} min {why}.")
+
 
 def _report_unauthorized(resp, *args, **kwargs):
-    """Response hook: make a credentials problem obvious in the log, once a minute."""
+    """Response hook: spot credential problems, pause, and say why."""
     global _last_401_log
-    if resp.status_code == 401 and time.time() - _last_401_log > 60:
-        _last_401_log = time.time()
-        log.error("Lighthouse refused this device's credentials (HTTP 401). "
-                  "Re-enroll it: on the Lighthouse run "
-                  "'lighthouse add-node <name> --reissue', then 'cobra' → Settings → "
-                  "Re-enroll with the new key.")
+    code = resp.status_code
+    if code == 401:
+        _set_auth_problem("refused", AUTH_REFUSED_PAUSE)
+    elif code == 429:
+        try:
+            detail = (resp.json() or {}).get("detail", "")
+        except Exception:
+            detail = ""
+        if "authentication" in detail.lower():
+            _set_auth_problem("locked", AUTH_LOCKED_PAUSE)
+        else:
+            _set_auth_problem("ratelimited", RATE_LIMIT_PAUSE)
+    elif code < 400 and resp.request is not None and \
+            resp.request.headers.get("Authorization"):
+        with _auth_lock:
+            if _auth_problem["kind"]:
+                log.info("LIGHTHOUSE: credentials accepted again - resuming normal operation")
+            _auth_problem["kind"] = None
     return resp
+
+
+class LighthousePaused(requests.exceptions.ConnectionError):
+    """Raised instead of sending while Lighthouse calls are paused."""
 
 
 def create_pinned_session(fingerprint: str = None, device_secret: str = None) -> requests.Session:
@@ -1719,7 +1802,21 @@ def probe_lighthouse(url: str) -> bool:
     """
     try:
         resp = get_session().get(f"{url}/api/v1/health", timeout=ENDPOINT_PROBE_TIMEOUT)
+        if resp.status_code == 429:
+            log.warning(f"Probe {url} - reachable, but refusing us: {_auth_reason() or 'HTTP 429'}")
+        elif resp.status_code != 200:
+            log.warning(f"Probe {url} - reachable, but answered HTTP {resp.status_code}")
         return resp.status_code == 200
+    except LighthousePaused as e:
+        log.warning(f"Probe {url} - skipped: {e}")
+        return False
+    except requests.exceptions.SSLError as e:
+        if "fingerprint" in str(e).lower():
+            log.error(f"Probe {url} - CERTIFICATE MISMATCH: the Lighthouse certificate is not "
+                      f"the pinned one. If you regenerated it, re-enroll this device.")
+        else:
+            log.warning(f"Probe {url} - TLS error: {e}")
+        return False
     except ssl.SSLError as e:
         err_msg = str(e)
         if "FINGERPRINT MISMATCH" in err_msg:
@@ -1732,11 +1829,25 @@ def probe_lighthouse(url: str) -> bool:
             log.warning(f"Probe {url} — TLS error: {e}")
         return False
     except requests.ConnectionError as e:
-        log.debug(f"Probe {url} — connection refused or unreachable")
+        log.info(f"Probe {url} - not reachable ({_short_conn_error(e)})")
         return False
     except Exception as e:
         log.debug(f"Probe {url} — failed: {type(e).__name__}: {e}")
         return False
+
+def _short_conn_error(e: Exception) -> str:
+    msg = str(e)
+    low = msg.lower()
+    if "10061" in msg or "refused" in low:
+        return "connection refused"
+    if "timed out" in low or "timeout" in low:
+        return "timed out"
+    if "10065" in msg or "unreachable" in low or "no route" in low:
+        return "no route to host"
+    if "name or service" in low or "getaddrinfo" in low or "11001" in msg:
+        return "name lookup failed"
+    return msg[:160]
+
 
 def select_lighthouse(public_url: str, local_url: str = None) -> tuple[str, bool]:
     """
@@ -4333,8 +4444,16 @@ class QuantumVPNService:
             # Every 3 failures, try to auto-heal cert fingerprint mismatch
             if startup_attempts % 3 == 0:
                 self._try_auto_heal_fingerprint()
-            log.warning(f"Initial connection failed — retrying in {startup_delay:.0f}s...")
-            time.sleep(startup_delay)
+            wait = max(startup_delay, _auth_pause_left())
+            if _auth_pause_left() > 0:
+                log.error(f"Initial connection failed: {_auth_reason()}. "
+                          f"Next try in {wait / 60:.0f} min.")
+            else:
+                log.warning(f"Initial connection failed — retrying in {wait:.0f}s...")
+            # sleep in small steps so a stop request is noticed
+            end = time.time() + wait
+            while self._running and time.time() < end:
+                time.sleep(1)
             startup_delay = min(startup_delay * RECONNECT_BACKOFF_FACTOR, RECONNECT_MAX_DELAY)
 
         if not self._running:
@@ -4498,9 +4617,15 @@ class QuantumVPNService:
                                 self._reconnect_delay * RECONNECT_BACKOFF_FACTOR,
                                 RECONNECT_MAX_DELAY,
                             )
-                            log.warning(
-                                f"Background reconnect failed — next attempt in {self._reconnect_delay:.0f}s"
-                            )
+                            paused = _auth_pause_left()
+                            if paused > 0:
+                                self._reconnect_delay = max(self._reconnect_delay, paused)
+                                log.error(f"Background reconnect failed: {_auth_reason()}. "
+                                          f"Next attempt in {paused / 60:.0f} min.")
+                            else:
+                                log.warning(
+                                    f"Background reconnect failed — next attempt in {self._reconnect_delay:.0f}s"
+                                )
                         self._last_reconnect_attempt = now
 
                 # wstunnel process health check — restart if it crashed
@@ -6750,6 +6875,18 @@ def main():
             print("  Either enroll first:  python client.py enroll --token <TOKEN> --lighthouse-public <URL>")
             print("  Or pass it directly:  python client.py service --lighthouse-public https://<ip>:<port>")
             sys.exit(1)
+
+        # Don't start a client that can only fail: each of its calls would count
+        # as a rejected login on the Lighthouse and lock this computer out.
+        if not ENROLLMENT_PATH.exists() and not CLIENT_ID_PATH.exists():
+            log.error("This device is not enrolled (no enrollment on file) - not starting. "
+                      "Run 'cobra' to enroll it.")
+            sys.exit(3)
+        load_device_secret()
+        if _secret_unreadable:
+            log.error("Can't read this device's key (%s) - not starting. Run CobraTail as "
+                      "Administrator (Windows) or root (Linux)." % DEVICE_SECRET_PATH)
+            sys.exit(3)
 
         svc = QuantumVPNService(
             public_url=public_url,
