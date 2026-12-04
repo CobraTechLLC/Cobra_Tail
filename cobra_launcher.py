@@ -1705,25 +1705,42 @@ def show_mesh_peers():
 
     # Prefer LAN URL, fall back to public
     peers = None
-    last_err = None
+    errors = []          # one line per URL tried, so a LAN failure isn't hidden
     for url in [local_url, public_url]:
         if not url:
             continue
         try:
             resp = session.get(f"{url}/api/v1/peers", timeout=8)
-            if resp.status_code == 401:
-                last_err = "credentials refused — re-enroll this device"
-                continue
             if resp.status_code == 200:
                 peers = resp.json().get("peers", [])
                 break
-            last_err = f"HTTP {resp.status_code}"
+            if resp.status_code == 401:
+                errors.append((url, "credentials refused - re-enroll this device"))
+            elif resp.status_code == 429:
+                errors.append((url, "locked out after too many failed logins - "
+                                    "wait 10 min or restart the Lighthouse"))
+            else:
+                errors.append((url, f"HTTP {resp.status_code}"))
+        except requests.exceptions.SSLError:
+            errors.append((url, "certificate does not match the pinned one"))
+        except requests.exceptions.ConnectionError as e:
+            msg = str(e)
+            if "10061" in msg or "refused" in msg.lower():
+                errors.append((url, "connection refused"))
+            elif "timed out" in msg.lower():
+                errors.append((url, "timed out"))
+            else:
+                errors.append((url, msg[:120]))
         except Exception as e:
-            last_err = str(e)
-            continue
+            errors.append((url, f"{type(e).__name__}: {str(e)[:120]}"))
 
     if peers is None:
-        print(f"  {RED}Could not reach Lighthouse{RESET}  {DIM}({last_err}){RESET}")
+        print(f"  {RED}Could not reach Lighthouse{RESET}")
+        for url, err in errors:
+            print(f"    {url}  {DIM}{err}{RESET}")
+        if len(errors) > 1:
+            print(f"  {DIM}(The public address is usually refused from inside your own "
+                  f"network - the LAN line is the one that matters at home.){RESET}")
         pause()
         return
 
