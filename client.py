@@ -488,7 +488,11 @@ def _report_unauthorized(resp, *args, **kwargs):
             detail = ""
         log.error(f"LIGHTHOUSE 401 on {resp.request.path_url if resp.request is not None else '?'}: "
                   f"{what}; pid {os.getpid()}; server said: {detail}")
-        _set_auth_problem("refused", AUTH_REFUSED_PAUSE)
+        # A device enrolled before keys existed, on a Lighthouse still in
+        # migration mode, is *expected* to get this on a few key-only endpoints
+        # while everything else works. Only pause for a real credential failure.
+        if not (what == "sent NO key" and "requires device credentials" in detail.lower()):
+            _set_auth_problem("refused", AUTH_REFUSED_PAUSE)
     elif code == 429:
         try:
             detail = (resp.json() or {}).get("detail", "")
@@ -497,7 +501,11 @@ def _report_unauthorized(resp, *args, **kwargs):
         if "authentication" in detail.lower():
             _set_auth_problem("locked", AUTH_LOCKED_PAUSE)
         else:
-            _set_auth_problem("ratelimited", RATE_LIMIT_PAUSE)
+            # A plain per-endpoint rate limit only affects that one endpoint;
+            # don't stop heartbeats and mesh calls over it (same as before).
+            log.warning(f"Lighthouse rate limit hit on "
+                        f"{resp.request.path_url if resp.request is not None else '?'} - "
+                        f"that call will be retried later")
     elif code < 400 and resp.request is not None and \
             resp.request.headers.get("Authorization") and \
             not _is_open_endpoint(resp.request.url):

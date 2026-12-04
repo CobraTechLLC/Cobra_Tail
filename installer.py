@@ -819,7 +819,7 @@ def uninstall(quiet: bool = False):
     parent = os.getppid()    # the .exe bootloader that launched this uninstaller
     stop_ps = (
         f"$d = '{INSTALL_DIR}'.ToLower(); "
-        f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne {me} -and $_.ProcessId -ne {parent} -and "
+        f"Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne {me} -and $_.ProcessId -ne {parent} -and $_.ProcessId -ne $PID -and "
         f"( ([string]$_.ExecutablePath).ToLower().StartsWith($d) -or "
         f"  ([string]$_.CommandLine).ToLower().Contains($d) ) }} | "
         f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"

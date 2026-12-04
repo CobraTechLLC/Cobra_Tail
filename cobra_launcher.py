@@ -1627,7 +1627,7 @@ def check_for_updates():
             continue        # version.txt is written once, below; unchanged files are skipped
         print(f"  Updating {filename}...", end=" ", flush=True)
         if install_file_bytes(filename, fetched[filename], dest_path):
-            print(f"{GREEN}OK{RESET}")
+            print(f"{GREEN}OK{RESET} {DIM}-> {dest_path}{RESET}")
             updated += 1
         else:
             print(f"{RED}FAILED{RESET}")
@@ -1638,7 +1638,7 @@ def check_for_updates():
         try:
             VERSION_FILE.parent.mkdir(parents=True, exist_ok=True)
             VERSION_FILE.write_text(remote_version)
-            print(f"  Updating version.txt... {GREEN}OK{RESET} (v{remote_version})")
+            print(f"  Updating version.txt... {GREEN}OK{RESET} (v{remote_version}) {DIM}-> {VERSION_FILE}{RESET}")
         except Exception as e:
             print(f"  {YELLOW}Could not write version.txt: {e}{RESET}")
 
